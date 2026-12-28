@@ -187,17 +187,23 @@ print(terbo.TER(threads=8).corpus_score(hyps, [hyps]).score, terbo.TER(threads=1
 @posix_only
 def test_interrupt_stops_scoring():
     rng = random.Random(0)
-    refs = [" ".join(fuzz.words(rng, 400, 300)) for _ in range(500)] * 40
-    metric = terbo.TER(threads=1, references=[refs])
+    refs = [fuzz.words(rng, 250, 5000) for _ in range(100)]
+    hyps = [" ".join(fuzz.perturb(rng, ref, 5000)) for ref in refs] * 60
+    metric = terbo.TER(threads=1, references=[[" ".join(ref) for ref in refs] * 60])
+    start = time.monotonic()
+    metric.corpus_score(hyps, None)
+    full = time.monotonic() - start
+
     previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
-    signal.setitimer(signal.ITIMER_REAL, 0.2)
     start = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
-            metric.corpus_score(refs[1:] + refs[:1], None)
+            signal.setitimer(signal.ITIMER_REAL, full / 10)
+            metric.corpus_score(hyps, None)
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-    assert time.monotonic() - start < 1
+    assert time.monotonic() - start < full / 2
 
 
 @pytest.mark.parametrize("options", [o for o in OPTIONS if "normalized" not in o] + [{"asian_support": True}])
@@ -258,6 +264,9 @@ before = scores()
 terbo.patch_sacrebleu()
 assert scores() == before
 assert issubclass(sacrebleu.metrics.METRICS["TER"], terbo.TER) and issubclass(sacrebleu.TER, terbo.TER)
+from sacrebleu.metrics.chrf import CHRF
+from sacrebleu.metrics.ter import TER
+assert issubclass(TER, terbo.TER) and issubclass(CHRF, terbo.CHRF)
 """
     subprocess.run([sys.executable, "-c", code], check=True)
 

@@ -171,6 +171,7 @@ def patch_sacrebleu() -> None:
     that ran `from sacrebleu import TER` earlier keep the original class.
     """
     for name, metric in (("TER", _CompatTER), ("CHRF", CHRF)):
-        for module in (sacrebleu, sacrebleu.metrics, sacrebleu.compat):
+        defined_in = getattr(sacrebleu.metrics, name.lower())
+        for module in (sacrebleu, sacrebleu.metrics, sacrebleu.compat, defined_in):
             setattr(module, name, metric)
         sacrebleu.metrics.METRICS[name] = metric
