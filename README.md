@@ -10,12 +10,11 @@ returns the scores of sacreBLEU there too.
 
 ## Install
 
-Python 3.10 or newer. Until there is a release on PyPI, this builds from source and needs
-[Rust](https://rustup.rs) 1.88 or newer:
-
 ```sh
-pip install git+https://github.com/kiankhooban/terbo
+pip install terbo
 ```
+
+or `uv pip install terbo`. There are wheels for Linux, macOS and Windows and Python 3.10 or newer.
 
 ## Use
 
