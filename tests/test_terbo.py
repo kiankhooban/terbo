@@ -69,7 +69,7 @@ def test_lowercases_every_character_like_python():
 
 @pytest.mark.parametrize("options", OPTIONS)
 def test_scores_and_signatures(options):
-    want, got = TER(**options), terbo.TER(**options)
+    want, got = TER(**options), terbo.TER(**options, sacrebleu_compat=True)
     a, b = want.corpus_score(HYPS, REFS, n_bootstrap=50), got.corpus_score(HYPS, REFS, n_bootstrap=50)
     assert vars(a) == vars(b)
     assert str(want.get_signature()) == str(got.get_signature())
@@ -125,13 +125,13 @@ def test_errors():
     ("カメラです", "カメラ です"),
     ("a <skipped>b", "a b"),
 ])
-def test_fix_tokenizer_follows_tercom(text, tokens):
-    metric = terbo.TER(normalized=True, asian_support=True, fix_tokenizer=True)
+def test_normalization_follows_tercom(text, tokens):
+    metric = terbo.TER(normalized=True, asian_support=True)
     refs = metric._cache_references([[text]])
     assert b" ".join(refs.__reduce__()[1][0][0][0]).decode() == tokens
     assert metric.sentence_score(text, [text]).score == 0
     assert "|tok:tercom-fixed|" in str(metric.get_signature())
-    restored = pickle.loads(pickle.dumps(terbo.TER(True, asian_support=True, references=[[text]], fix_tokenizer=True)))
+    restored = pickle.loads(pickle.dumps(terbo.TER(True, asian_support=True, references=[[text]])))
     assert restored.corpus_score([text], None).score == 0
 
 
@@ -198,3 +198,17 @@ def test_interrupt_stops_scoring():
     finally:
         signal.signal(signal.SIGALRM, previous)
     assert time.monotonic() - start < 1
+
+
+@pytest.mark.parametrize("options", [o for o in OPTIONS if "normalized" not in o] + [{"asian_support": True}])
+def test_default_equals_sacrebleu_without_normalization(options):
+    want, got = TER(**options), terbo.TER(**options)
+    assert vars(want.corpus_score(HYPS, REFS)) == vars(got.corpus_score(HYPS, REFS))
+    assert str(want.get_signature()) == str(got.get_signature())
+
+
+def test_custom_tokenizer_needs_compat_when_normalized():
+    metric = terbo.TER(normalized=True)
+    metric.tokenizer = str.lower
+    with pytest.raises(TypeError):
+        metric.sentence_score("a", ["a"])

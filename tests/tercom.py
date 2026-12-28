@@ -1,4 +1,4 @@
-"""Compare `fix_tokenizer` with the Java Tercom tokenizer: python tests/tercom.py FILE
+"""Compare normalized tokens with the Java Tercom tokenizer: python tests/tercom.py FILE
 
 Each line of FILE holds no_punct, asian_support, the text and the Tercom tokens joined by spaces,
 the last two in base64."""

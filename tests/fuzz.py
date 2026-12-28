@@ -75,7 +75,7 @@ def check_texts(rng):
     hyps = [hyp for hyp, _ in segments]
     streams = list(zip(*(refs for _, refs in segments)))
     expected = TER(**options)._extract_corpus_statistics(hyps, streams)
-    actual = terbo.TER(**options, threads=rng.randint(1, 3))._extract_corpus_statistics(hyps, streams)
+    actual = terbo.TER(**options, threads=rng.randint(1, 3), sacrebleu_compat=True)._extract_corpus_statistics(hyps, streams)
     for segment, want, got in zip(segments, expected, actual, strict=True):
         assert got == want, (options, segment, want, got)
 

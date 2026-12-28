@@ -20,10 +20,11 @@ class TER(_SacrebleuTER):
     another tokenizer, are scored by the sacreBLEU code at its speed.
 
     :param threads: Number of threads. By default chosen from the input size and the CPU count.
-    :param fix_tokenizer: Follow the original Tercom where the sacreBLEU normalization differs:
-        references are normalized once, words hyphenated across lines are joined, runs of kana are
-        split off and `<skipped>` tags are dropped. Only affects `normalized=True`. Scores can
-        differ from sacreBLEU, so the signature then says `tok:tercom-fixed`.
+    :param sacrebleu_compat: Repeat the errors of the sacreBLEU normalization. By default,
+        `normalized=True` follows the original Tercom instead: references are normalized once,
+        words hyphenated across lines are joined, runs of kana are split off and `<skipped>` tags
+        are dropped. These scores can differ from sacreBLEU, so their signature says
+        `tok:tercom-fixed`. Without `normalized` this option changes nothing.
     """
 
     def __init__(self, normalized: bool = False,
@@ -32,20 +33,20 @@ class TER(_SacrebleuTER):
                  case_sensitive: bool = False,
                  references: Optional[Sequence[Sequence[str]]] = None,
                  threads: Optional[int] = None,
-                 fix_tokenizer: bool = False):
+                 sacrebleu_compat: bool = False):
         if threads is not None and index(threads) < 1:
             raise ValueError("threads must be at least 1")
         self._threads = threads
-        self._fix_tokenizer = bool(fix_tokenizer)
+        self._fixed = bool(normalized) and not sacrebleu_compat
         super().__init__(normalized, no_punct, asian_support, case_sensitive, references)
-        if fix_tokenizer:
+        if self._fixed:
             self.tokenizer_signature = "tercom-fixed"
 
     def _is_customized(self) -> bool:
         customized = type(self.tokenizer) is not TercomTokenizer or any(
             getattr(type(self), hook) is not getattr(_SacrebleuTER, hook) for hook in _HOOKS)
-        if customized and self._fix_tokenizer:
-            raise TypeError("fix_tokenizer cannot be combined with custom tokenization or statistics")
+        if customized and self._fixed:
+            raise TypeError("custom tokenization or statistics with normalized=True need sacrebleu_compat=True")
         return customized
 
     def _cache_references(self, references: Sequence[Sequence[str]]):
@@ -58,7 +59,7 @@ class TER(_SacrebleuTER):
         options = self.tokenizer
         return References(segments, bool(options._normalized), bool(options._no_punct),
                           bool(options._asian_support), bool(options._case_sensitive),
-                          self._fix_tokenizer, self._threads)
+                          self._fixed, self._threads)
 
     def _extract_corpus_statistics(self, hypotheses: Sequence[str],
                                    references: Optional[Sequence[Sequence[str]]]):

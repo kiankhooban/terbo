@@ -1,8 +1,8 @@
 # terbo
 
 The [Translation Edit Rate](https://aclanthology.org/2006.amta-papers.25/) of
-[sacreBLEU](https://github.com/mjpost/sacrebleu), rewritten in Rust. Same scores, hundreds to
-thousands of times faster.
+[sacreBLEU](https://github.com/mjpost/sacrebleu), rewritten in Rust. Hundreds to thousands of times
+faster, with the same scores by default and without the errors sacreBLEU makes when `normalized=True`.
 
 ```python
 from terbo import TER
@@ -16,7 +16,7 @@ resampling and paired significance tests work as before.
 ## Speed
 
 One WMT system output against two references, on an Intel i3-6006U (2 cores, 4 threads).
-Documents are 10 sentences joined together. sacreBLEU 2.6.0 ran once, terbo is the best of 10 runs.
+Documents are 10 sentences joined together. The normalized row uses `sacrebleu_compat=True`. sacreBLEU 2.6.0 ran once, terbo is the best of 10 runs.
 
 | Input | sacreBLEU | terbo, 1 thread | terbo, 4 threads | Speedup |
 |---|---|---|---|---|
@@ -28,32 +28,45 @@ Documents are 10 sentences joined together. sacreBLEU 2.6.0 ran once, terbo is t
 
 Reproduce with `python bench/bench.py DATA --sacrebleu`. The last rows take sacreBLEU many minutes.
 
-## Same scores
+## Scores compared with sacreBLEU
 
-sacreBLEU is the reference: segment statistics are compared for equality, not within a tolerance.
-Differential tests cover 94,742 segments from 67 WMT21 and WMT22 systems and random and targeted
-word lists. The sacreBLEU version is pinned because a change to its TER would need the same change
-here.
+| Setting | Scores | Signature |
+|---|---|---|
+| `TER()` and any options except `normalized` | identical | identical |
+| `TER(normalized=True)` | corrected | `tok:tercom-fixed` |
+| `TER(normalized=True, sacrebleu_compat=True)` | identical, errors included | identical |
+
+"Identical" is tested as equality of the statistics of every segment, without a tolerance: on 94,742
+segments from 67 WMT21 and WMT22 systems, and on random and targeted inputs. The sacreBLEU version
+is pinned because a change to its TER would need the same change here.
+
+### What is corrected
+
+With `normalized=True`, sacreBLEU 2.6.0 differs from the original
+[Tercom](https://github.com/jhclark/tercom) in four ways. terbo produces the same tokens as the
+Java code of Tercom on 236,610 texts.
+
+| Error in sacreBLEU | Hypothesis | Reference | sacreBLEU | terbo |
+|---|---|---|---|---|
+| References are normalized twice ([#324](https://github.com/mjpost/sacrebleu/issues/324)) | `It is James's.` | `It is James's.` | 40 | 0 |
+| Words hyphenated across lines are not joined | `a good trans-⏎lation` | `a good translation` | 66.7 | 0 |
+| Runs of kana are not split off ([#314](https://github.com/mjpost/sacrebleu/pull/314)) | `カメラです` | `カメラでした` | 100 | 50 |
+| `<skipped>` tags are kept | `a <skipped> b` | `a b` | 150 | 0 |
+
+Effect on WMT system scores, with `asian_support=True` for Chinese and Japanese:
+
+| Languages | Systems | Mean, sacreBLEU | Mean, terbo | Largest change | Same ranking |
+|---|---|---|---|---|---|
+| en-ja | 15 | 60.83 | 57.03 | 4.79 | no |
+| cs-en | 11 | 31.46 | 31.46 | 0.0015 | yes |
+| en-de | 9 | 37.77 | 37.77 | 0.0005 | yes |
+| de-en | 19 | 36.93 | 36.93 | 0 | yes |
+| en-zh | 13 | 27.96 | 27.96 | 0 | yes |
+
+### Limits
 
 `translation_edit_rate` accepts lists of strings only. Subclasses that override tokenization or
 segment statistics are scored by the sacreBLEU code, at its speed.
-
-## `fix_tokenizer`
-
-With `normalized=True`, sacreBLEU differs from the original
-[Tercom](https://github.com/jhclark/tercom) in four ways:
-
-- References are normalized twice, so `It is James's.` scores 40 against itself
-  ([#324](https://github.com/mjpost/sacrebleu/issues/324)).
-- A hyphen is removed at the start of a line instead of at the end, so words hyphenated across
-  lines are not joined.
-- Runs of hiragana and katakana are not split off
-  ([#314](https://github.com/mjpost/sacrebleu/pull/314)).
-- `<skipped>` tags are kept.
-
-`TER(normalized=True, fix_tokenizer=True)` follows Tercom. Its tokens equal those of the Java
-tokenizer on 236,610 texts. The scores are not comparable with sacreBLEU, so the signature says
-`tok:tercom-fixed`.
 
 ## How it works
 

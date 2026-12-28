@@ -29,7 +29,7 @@ if __name__ == "__main__":
         for unit, h, r in (("sentences", hyps, refs), ("documents", docs, doc_refs)):
             line = f"{name:20} {unit:10}"
             for threads in (1, 2, 4, None):
-                metric = terbo.TER(**options, threads=threads)
+                metric = terbo.TER(**options, threads=threads, sacrebleu_compat=True)
                 line += f" | t={threads}: {best(lambda: metric.corpus_score(h, r), 10):7.2f} ms"
             if "--sacrebleu" in sys.argv:
                 line += f" | sacrebleu: {best(lambda: TER(**options).corpus_score(h, r), 1):9.1f} ms"
