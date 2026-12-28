@@ -9,11 +9,14 @@ use pyo3::{IntoPyObjectExt, intern};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 use ter::Workspace;
 use tokens::{Scratch, Tokenizer, Tokens, can_lowercase};
 
 /// Segments handed to a thread at a time.
 const CHUNK: usize = 16;
+/// Time between checks for Python signals.
+const SIGNAL_INTERVAL: Duration = Duration::from_millis(50);
 /// Input size that justifies one more thread.
 const BYTES_PER_THREAD: usize = 32 * 1024;
 
@@ -45,7 +48,11 @@ impl Text {
             _ => {}
         }
         if lower {
-            s = s.call_method0(intern!(py, "lower"))?.cast_into()?;
+            // Not `s.lower()`: sacreBLEU drops the type of `str` subclasses before lowercasing.
+            s = py
+                .get_type::<PyString>()
+                .call_method1(intern!(py, "lower"), (&s,))?
+                .cast_into()?;
         }
         if s.to_str().is_ok() {
             return Ok(Self::Shared(s.try_into()?));
@@ -59,39 +66,53 @@ impl Text {
     }
 }
 
-/// Runs `job` on every index below `n` and returns the results in order.
+/// Runs `job` on every index below `n` and returns the results in order. Stops early if a Python
+/// signal handler raises, as for Ctrl-C.
 ///
 /// Threads end with the call: sacreBLEU forks worker processes, and a thread pool does not
-/// survive a fork.
+/// survive a fork. If the system refuses to start a thread, the others do its share.
 fn parallel<T: Send, S>(
     n: usize,
     threads: usize,
     state: impl Fn() -> S + Sync,
     job: impl Fn(&mut S, usize) -> T + Sync,
-) -> Vec<T> {
-    if threads <= 1 {
-        let mut state = state();
-        return (0..n).map(|i| job(&mut state, i)).collect();
-    }
+) -> PyResult<Vec<T>> {
     let next = AtomicUsize::new(0);
-    let work = || {
+    let work = |poll: &mut dyn FnMut() -> bool| {
         let mut state = state();
         let mut done = Vec::new();
-        loop {
+        while poll() {
             let start = next.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= n {
-                return done;
+                break;
             }
             let end = n.min(start + CHUNK);
-            done.push((
-                start,
-                (start..end).map(|i| job(&mut state, i)).collect::<Vec<T>>(),
-            ));
+            let results: Vec<T> = (start..end).map(|i| job(&mut state, i)).collect();
+            done.push((start, results));
         }
+        done
+    };
+    let mut signals = Ok(());
+    let mut last_check = Instant::now();
+    let mut check_signals = || {
+        if last_check.elapsed() >= SIGNAL_INTERVAL {
+            last_check = Instant::now();
+            signals = Python::attach(|py| py.check_signals());
+            if signals.is_err() {
+                next.store(n, Ordering::Relaxed);
+            }
+        }
+        signals.is_ok()
     };
     let mut chunks = thread::scope(|scope| {
-        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
-        let mut chunks = work();
+        let helpers: Vec<_> = (1..threads.min(n.div_ceil(CHUNK)))
+            .map_while(|_| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, || work(&mut || true))
+                    .ok()
+            })
+            .collect();
+        let mut chunks = work(&mut check_signals);
         for helper in helpers {
             chunks.extend(
                 helper
@@ -101,8 +122,9 @@ fn parallel<T: Send, S>(
         }
         chunks
     });
+    signals?;
     chunks.sort_unstable_by_key(|c| c.0);
-    chunks.into_iter().flat_map(|c| c.1).collect()
+    Ok(chunks.into_iter().flat_map(|c| c.1).collect())
 }
 
 fn thread_count(requested: Option<usize>, bytes: usize) -> usize {
@@ -168,7 +190,7 @@ impl References {
                         .collect()
                 },
             )
-        });
+        })?;
         Ok(Self {
             segments,
             tokenizer,
@@ -214,7 +236,7 @@ impl References {
                     (edits, ref_len as f64 / refs.len() as f64)
                 },
             )
-        });
+        })?;
         stats
             .into_iter()
             .map(|(edits, ref_len)| {
@@ -285,7 +307,7 @@ fn collect_tokens<'a>(words: impl Iterator<Item = &'a [u8]>) -> Tokens {
     tokens
 }
 
-/// Number of edits and reference length for two lists of words.
+/// Number of edits and reference length for two lists of words, which must be strings.
 #[pyfunction]
 fn translation_edit_rate(
     words_hyp: Vec<Bound<'_, PyAny>>,

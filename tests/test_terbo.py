@@ -1,6 +1,9 @@
 import pickle
 import random
+import signal
+import subprocess
 import sys
+import time
 
 import pytest
 from sacrebleu.metrics import TER
@@ -127,3 +130,66 @@ def test_fix_tokenizer_follows_tercom(text, tokens):
     assert "|tok:tercom-fixed|" in str(metric.get_signature())
     restored = pickle.loads(pickle.dumps(terbo.TER(True, asian_support=True, references=[[text]], fix_tokenizer=True)))
     assert restored.corpus_score([text], None).score == 0
+
+
+def test_capital_sigma_before_every_character():
+    chars = [c for c in map(chr, range(sys.maxunicode + 1)) if not c.isspace()]
+    words = ["AΣ" + c for c in chars]
+    refs = terbo.TER()._cache_references([words])
+    lowered = [segment[0][0] for segment in refs.__reduce__()[1][0]]
+    assert [w.decode("utf-8", "surrogatepass") for w in lowered] == [w.lower() for w in words]
+
+
+def test_overridden_hooks_are_used():
+    def customize(base):
+        class Preprocess(base):
+            def _preprocess_segment(self, sent):
+                return sent.replace("x", "y")
+
+        class Statistics(base):
+            def _compute_segment_statistics(self, hypothesis, ref_kwargs):
+                return [7, 10.0]
+
+        reverse = base()
+        reverse.tokenizer = lambda sent: sent[::-1]
+        return Preprocess(), Statistics(), reverse
+
+    for want, got in zip(customize(TER), customize(terbo.TER)):
+        for hyp, ref in (("x", "y"), ("ab", "ba")):
+            assert vars(got.sentence_score(hyp, [ref])) == vars(want.sentence_score(hyp, [ref]))
+
+
+def test_option_values():
+    for base in (TER, terbo.TER):
+        metric = base()
+        metric.no_punct = True
+        assert metric.sentence_score("a.", ["a"]).score == 100
+        assert base(normalized=1, no_punct=None).sentence_score("a.", ["a ."]).score == 0
+    with pytest.raises(TypeError):
+        terbo.TER(threads=1.5)
+
+
+def test_refused_threads_are_not_needed():
+    code = """
+import resource, terbo
+resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+hyps = ["a b c d"] * 5000
+print(terbo.TER(threads=8).corpus_score(hyps, [hyps]).score, terbo.TER(threads=10**6).corpus_score(["a"], [["a"]]).score)
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.stdout.split() == ["0.0", "0.0"], done.stderr
+
+
+def test_interrupt_stops_scoring():
+    rng = random.Random(0)
+    refs = [" ".join(fuzz.words(rng, 400, 300)) for _ in range(500)] * 40
+    metric = terbo.TER(threads=1, references=[refs])
+    previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+    signal.setitimer(signal.ITIMER_REAL, 0.2)
+    start = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            metric.corpus_score(refs[1:] + refs[:1], None)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert time.monotonic() - start < 1

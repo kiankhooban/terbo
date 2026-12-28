@@ -179,9 +179,9 @@ const LOWERCASE_LIMIT: u32 = 0x530;
 
 /// Whether `lowercase` gives the same result as Python `str.lower`.
 ///
-/// Covers Latin, Greek, Cyrillic, scripts without case, punctuation and CJK. The other characters
-/// have lowercase forms past `LOWERCASE_LIMIT` or depend on the Unicode version of the
-/// interpreter. A capital sigma is only covered before a letter, where it cannot be word-final.
+/// Covers common Latin, Greek and Cyrillic, scripts without case, punctuation and CJK. Everything
+/// else is left to Python, although not all of it needs that. A capital sigma is only covered
+/// directly before a letter: elsewhere it may be word-final, which changes its lowercase form.
 pub fn can_lowercase(text: &str) -> bool {
     if text.is_ascii() {
         return true;
@@ -189,9 +189,9 @@ pub fn can_lowercase(text: &str) -> bool {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let covered = match c {
-            'Σ' => chars
-                .peek()
-                .is_some_and(|n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ω' | 'ά'..='ώ')),
+            'Σ' => chars.peek().is_some_and(
+                |n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ρ' | 'Σ'..='Ω' | 'ά'..='ώ'),
+            ),
             '\0'..='\u{12F}' | '\u{131}'..='\u{24F}' | '\u{370}'..='\u{52F}' => true,
             '\u{590}'..='\u{109F}' | '\u{2000}'..='\u{20FF}' | '\u{2E80}'..='\u{A3FF}' => true,
             '\u{AC00}'..='\u{D7A3}' | '\u{FF00}'..='\u{FF20}' | '\u{FF3B}'..='\u{FFEF}' => true,
@@ -322,6 +322,7 @@ fn normalize(text: &[u8], asian: bool, fixed: bool, scratch: &mut Scratch) {
     replace(a, b, |s, i| {
         let split = is_stop(s[i]) && i >= free && s.get(i + 1).is_some_and(|n| !n.is_ascii_digit());
         split.then(|| {
+            // The match includes the next character. Its further bytes are never a stop.
             free = i + 2;
             (pad_stop(s[i]), 1)
         })

@@ -3,7 +3,7 @@
 //! sacreBLEU fills a beam-limited edit distance matrix cell by cell for every candidate shift.
 //! Here a matrix row is two 64-bit masks holding the +1/-1 differences between neighbouring
 //! cells (Hyyrö 2003), so a row costs a few instructions. The beam is at most 50 columns wide,
-//! so a 64-column window that slides with it is enough for a reference of any length.
+//! so a 64-column window that slides with it is enough. The exception is `Beam::Wide`.
 
 use crate::tokens::{Tokens, hash_token};
 use hashbrown::HashTable;
@@ -317,8 +317,9 @@ impl Workspace {
     /// Computes row `i` from row `i - 1`.
     ///
     /// Cells outside the beam count as infinite in sacreBLEU. Differences of +1 and -1 cannot
-    /// express that, so each such cell instead gets a finite value too high to win a minimum
-    /// against a cell inside the beam: `D + distance` from the nearest cell of its row.
+    /// express that, so each such cell instead gets `D + distance` from the nearest cell of its
+    /// row. That is too high to lower a minimum over cells inside the beam, but it can tie with
+    /// one, so `trace_op` has to rule out steps that come from outside the beam.
     #[inline(always)]
     fn step<const BEAM: u8>(&self, prev: &Row, i: usize, word: u32) -> Row {
         let (mut pos, mut neg) = (prev.pos, prev.neg);
