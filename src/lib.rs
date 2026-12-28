@@ -8,6 +8,7 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyList, PyString};
 use pyo3::{IntoPyObjectExt, intern};
 use std::ops::Deref;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ const CHUNK: usize = 16;
 /// Time between checks for Python signals.
 const SIGNAL_INTERVAL: Duration = Duration::from_millis(50);
 /// Input size that justifies one more thread.
-const BYTES_PER_THREAD: usize = 32 * 1024;
+const BYTES_PER_THREAD: usize = 16 * 1024;
 
 /// String contents that can be read without holding the GIL.
 enum Text {
@@ -129,12 +130,14 @@ fn parallel<T: Send, S>(
 }
 
 fn thread_count(requested: Option<usize>, bytes: usize) -> usize {
+    // Finding out the CPU count reads files, which takes longer than scoring a few segments.
+    static CPUS: OnceLock<usize> = OnceLock::new();
     requested.unwrap_or_else(|| {
         let useful = bytes / BYTES_PER_THREAD + 1;
         if useful == 1 {
             1
         } else {
-            thread::available_parallelism().map_or(1, |n| useful.min(n.get()))
+            useful.min(*CPUS.get_or_init(|| thread::available_parallelism().map_or(1, |n| n.get())))
         }
     })
 }
@@ -142,7 +145,7 @@ fn thread_count(requested: Option<usize>, bytes: usize) -> usize {
 /// Reference strings of each segment, lowercased if asked for.
 #[pyclass(frozen, module = "terbo._core")]
 struct ChrfReferences {
-    segments: Vec<Vec<Vec<u8>>>,
+    segments: Vec<Vec<Text>>,
     lowercase: bool,
 }
 
@@ -152,11 +155,12 @@ impl ChrfReferences {
     fn new(segments: Vec<Vec<Bound<'_, PyAny>>>, lowercase: bool) -> PyResult<Self> {
         let prepare = |text: &Bound<'_, PyAny>| {
             let text = Text::new(text, lowercase)?;
-            let mut out = text.to_vec();
-            if lowercase {
-                tokens::lowercase(&text, &mut out);
+            if !lowercase {
+                return Ok(text);
             }
-            Ok(out)
+            let mut lowered = Vec::new();
+            tokens::lowercase(&text, &mut lowered);
+            Ok(Text::Copied(lowered))
         };
         let segments = segments
             .iter()
@@ -198,7 +202,12 @@ impl ChrfReferences {
             .take(self.segments.len())
             .map(|h| Text::new(h, self.lowercase))
             .collect::<PyResult<Vec<Text>>>()?;
-        let bytes = self.segments.iter().flatten().map(Vec::len).sum::<usize>()
+        let bytes = self
+            .segments
+            .iter()
+            .flatten()
+            .map(|r| r.len())
+            .sum::<usize>()
             + texts.iter().map(|t| t.len()).sum::<usize>();
         py.detach(|| {
             parallel(
@@ -211,7 +220,7 @@ impl ChrfReferences {
                         tokens::lowercase(hyp, lowered);
                         hyp = lowered;
                     }
-                    let refs = self.segments[i].iter().map(Vec::as_slice);
+                    let refs = self.segments[i].iter().map(|r| &**r);
                     workspace.statistics(hyp, refs, &options)
                 },
             )
@@ -233,7 +242,11 @@ impl ChrfReferences {
     fn _restore(segments: Vec<Vec<Bound<'_, PyBytes>>>, lowercase: bool) -> Self {
         let segments = segments
             .iter()
-            .map(|refs| refs.iter().map(|r| r.as_bytes().to_vec()).collect())
+            .map(|refs| {
+                refs.iter()
+                    .map(|r| Text::Copied(r.as_bytes().to_vec()))
+                    .collect()
+            })
             .collect();
         Self {
             segments,

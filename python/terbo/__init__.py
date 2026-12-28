@@ -158,6 +158,11 @@ class CHRF(_RustMetric, _SacrebleuCHRF):
         return ref_cache.score(hypotheses, self.char_order, self.word_order, bool(self.whitespace),
                                float(self.beta ** 2), bool(self.eps_smoothing), self._threads)
 
+    def _aggregate_and_compute(self, stats: list[list[int]]) -> Any:
+        if len(stats) > 1 and not self._is_customized():
+            stats = [[sum(counts) for counts in zip(*stats)]]
+        return super()._aggregate_and_compute(stats)
+
 
 class _CompatTER(TER):
     def __init__(self, *args: Any, **kwargs: Any):

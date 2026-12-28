@@ -12,6 +12,7 @@
 
 use crate::tokens::{Tokens, hash_token};
 use hashbrown::HashTable;
+use std::ops::Range;
 
 const MAX_SHIFT_SIZE: usize = 10;
 const MAX_SHIFT_DIST: usize = 50;
@@ -368,26 +369,37 @@ impl Workspace {
         }
     }
 
-    fn fill_rows<const BEAM: u8>(&mut self, from: usize) {
+    fn first_row<const BEAM: u8>(&mut self) {
+        let max_col = if BEAM == Beam::Window as u8 {
+            self.bands[1].max_col
+        } else {
+            self.reference.len()
+        };
+        if self.rows.len() <= self.hyp.len() {
+            self.rows.resize(self.hyp.len() + 1, Row::default());
+        }
+        self.rows[0] = Row {
+            pos: !0,
+            value: max_col as u32,
+            ..Row::default()
+        };
+    }
+
+    /// Updates the rows after the words in `changed` moved. Returns the last row computed: below
+    /// it, all steps are the same as before.
+    fn fill_rows<const BEAM: u8>(&mut self, changed: Range<usize>) -> usize {
         let n_h = self.hyp.len();
-        self.rows.truncate(from + 1);
-        if from == 0 {
-            self.rows.clear();
-            let max_col = if BEAM == Beam::Window as u8 {
-                self.bands[1].max_col
-            } else {
-                self.reference.len()
-            };
-            self.rows.push(Row {
-                pos: !0,
-                value: max_col as u32,
-                ..Row::default()
-            });
-        }
-        for i in from + 1..=n_h {
+        for i in changed.start + 1..=n_h {
             let row = self.step::<BEAM>(&self.rows[i - 1], i, self.hyp[i - 1]);
-            self.rows.push(row);
+            let old = std::mem::replace(&mut self.rows[i], row);
+            if i >= changed.end && row.pos == old.pos && row.neg == old.neg {
+                for later in &mut self.rows[i + 1..=n_h] {
+                    later.value = later.value + row.value - old.value;
+                }
+                return i;
+            }
         }
+        n_h
     }
 
     fn trace_op<const BEAM: u8>(&self, i: usize, col: usize) -> Op {
@@ -423,9 +435,12 @@ impl Workspace {
     /// Walks back through the matrix and updates the alignment and error positions.
     ///
     /// Rows up to `unchanged` are the same as in the previous walk, so once the new path meets
-    /// the old one there, the rest is already in place.
-    fn align_words<const BEAM: u8>(&mut self, unchanged: usize) {
-        let (mut i, mut col) = (self.hyp.len(), self.reference.len());
+    /// the old one there, the rest is already in place. So is the part below row `from`.
+    fn align_words<const BEAM: u8>(&mut self, unchanged: usize, from: usize) {
+        let (mut i, mut col) = (from, self.reference.len());
+        if from < self.hyp.len() {
+            col = self.align.partition_point(|&row| row <= from);
+        }
         while i > 0 || col > 0 {
             if i <= unchanged && col > 0 && self.align[col - 1] == i {
                 break;
@@ -591,25 +606,35 @@ impl Workspace {
             .filter(|&gain| gain >= needed)
     }
 
-    /// Edit distance without a beam.
-    fn full_distance(&mut self) -> u32 {
-        let n_r = self.reference.len();
+    /// Whether `distance`, that of a path inside the beam, is the edit distance without a beam.
+    ///
+    /// Skips the blocks of cells that no path of that length can reach. Cells next to them are
+    /// computed as if the distance grew by one per step there, which is never too low.
+    fn is_exact(&mut self, distance: u32) -> bool {
+        let (n_h, n_r) = (self.hyp.len(), self.reference.len());
+        let detour = (distance as usize - n_h.abs_diff(n_r)) / 2;
+        let left = n_h.saturating_sub(n_r) + detour;
+        let right = n_r.saturating_sub(n_h) + detour;
         let blocks = n_r.div_ceil(64);
         let last = (n_r - 1) % 64;
         self.full_row.clear();
         self.full_row.resize(blocks, (!0, 0));
         let mut value = n_r as u32;
-        for &word in &self.hyp {
+        for (i, &word) in self.hyp.iter().enumerate() {
             let base = word as usize * self.stride;
             let (mut pos_in, mut neg_in) = (1, 0);
-            for (block, (pos, neg)) in self.full_row.iter_mut().enumerate() {
+            let first = i.saturating_sub(left) / 64;
+            let end = (i + right) / 64 + 1;
+            for (block, (pos, neg)) in self.full_row.iter_mut().enumerate().take(end).skip(first) {
                 let eq = self.masks[base + block] | neg_in;
                 let diag_zero = ((eq & *pos).wrapping_add(*pos) ^ *pos) | eq | *neg;
                 let down_pos = *neg | !(diag_zero | *pos);
                 let down_neg = diag_zero & *pos;
-                if block + 1 == blocks {
-                    value += (down_pos >> last & 1) as u32;
-                    value -= (down_neg >> last & 1) as u32;
+                if block + 1 == end.min(blocks) {
+                    // Cells further right are still one apart, so they change alike.
+                    let top = if block + 1 == blocks { last } else { 63 };
+                    value += (down_pos >> top & 1) as u32;
+                    value -= (down_neg >> top & 1) as u32;
                 }
                 let down = (down_pos << 1) | pos_in;
                 *pos = (down_neg << 1) | neg_in | !(diag_zero | down);
@@ -617,15 +642,19 @@ impl Workspace {
                 (pos_in, neg_in) = (down_pos >> 63, down_neg >> 63);
             }
         }
-        value
+        value == distance
     }
 
     fn search<const BEAM: u8>(&mut self, floor: u32) -> u32 {
         let wide = BEAM == Beam::Wide as u8;
         let (n_h, n_r) = (self.hyp.len(), self.reference.len());
-        let (mut shifts, mut checked, mut dirty_from) = (0, 0, 0);
+        let (mut shifts, mut checked, mut changed) = (0, 0, 0..n_h);
+        if !wide {
+            self.first_row::<BEAM>();
+        }
         let mut exact = BEAM == Beam::Full as u8;
         loop {
+            let mut last_row = n_h;
             let current = if wide {
                 let (distance, ops) = wide_distance(&self.hyp, &self.reference);
                 let (mut i, mut col) = (n_h, n_r);
@@ -635,14 +664,14 @@ impl Workspace {
                 self.sum_errors();
                 distance
             } else {
-                self.fill_rows::<BEAM>(dirty_from);
+                last_row = self.fill_rows::<BEAM>(changed.clone());
                 self.rows[n_h].value
             };
             if current == floor {
                 return shifts + current;
             }
             if !wide {
-                self.align_words::<BEAM>(dirty_from);
+                self.align_words::<BEAM>(changed.start, last_row);
             }
             if !self.collect_candidates(&mut checked) {
                 return shifts + current;
@@ -653,7 +682,7 @@ impl Workspace {
             exact = exact
                 || (!wide
                     && (current as usize + n_h.abs_diff(n_r) < 2 * BEAM_WIDTH - 2
-                        || (n_r <= MAX_TABLE_WORDS && self.full_distance() == current)));
+                        || (n_r <= MAX_TABLE_WORDS && self.is_exact(current))));
             let max_gain = current - floor;
             let mut best: Option<(u32, Candidate, usize)> = None;
             let mut shared = Shared::default();
@@ -696,7 +725,7 @@ impl Workspace {
             };
             let shift = Rotation::new(c, len, n_h);
             self.hyp[shift.begin..shift.end].rotate_left(shift.mid - shift.begin);
-            dirty_from = shift.begin;
+            changed = shift.begin..shift.end;
             // An exact distance that drops by the most a shift allows is exact again.
             exact = BEAM == Beam::Full as u8 || (exact && gain == shift.max_gain());
             shifts += 1;

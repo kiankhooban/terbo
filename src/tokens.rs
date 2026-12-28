@@ -198,10 +198,15 @@ pub fn can_lowercase(text: &str) -> bool {
     if text.is_ascii() {
         return true;
     }
-    let mut chars = text.chars().peekable();
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
+        if c.is_ascii() {
+            let rest = chars.as_str();
+            chars = rest[ascii_prefix(rest.as_bytes()).len()..].chars();
+            continue;
+        }
         let covered = match c {
-            'Σ' => chars.peek().is_some_and(
+            'Σ' => chars.clone().next().is_some_and(
                 |n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ρ' | 'Σ'..='Ω' | 'ά'..='ώ'),
             ),
             '\0'..='\u{12F}' | '\u{131}'..='\u{24F}' | '\u{370}'..='\u{52F}' => true,
@@ -216,6 +221,11 @@ pub fn can_lowercase(text: &str) -> bool {
     true
 }
 
+fn ascii_prefix(text: &[u8]) -> &[u8] {
+    let end = text.iter().position(|b| !b.is_ascii());
+    &text[..end.unwrap_or(text.len())]
+}
+
 fn push_lowercase(c: u32, out: &mut Vec<u8>) {
     if c < 0x80 {
         out.push((c as u8).to_ascii_lowercase());
@@ -228,14 +238,17 @@ fn push_lowercase(c: u32, out: &mut Vec<u8>) {
 
 pub fn lowercase(text: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    if text.is_ascii() {
-        out.extend_from_slice(text);
-        out.make_ascii_lowercase();
-        return;
-    }
     out.reserve(text.len());
     let mut i = 0;
     while i < text.len() {
+        if text[i].is_ascii() {
+            let ascii = ascii_prefix(&text[i..]);
+            let start = out.len();
+            out.extend_from_slice(ascii);
+            out[start..].make_ascii_lowercase();
+            i += ascii.len();
+            continue;
+        }
         let (c, len) = decode(&text[i..]);
         if c < LOWERCASE_LIMIT {
             push_lowercase(c, out);
@@ -368,7 +381,7 @@ fn normalize(text: &[u8], asian: bool, fixed: bool, scratch: &mut Scratch) {
 fn remove(text: &mut Vec<u8>, other: &mut Vec<u8>, pattern: &[u8]) {
     let mut free = 0;
     replace(text, other, |s, i| {
-        let found = i >= free && s[i..].starts_with(pattern);
+        let found = s[i] == pattern[0] && i >= free && s[i..].starts_with(pattern);
         found.then(|| {
             free = i + pattern.len();
             ("", pattern.len())
@@ -435,7 +448,7 @@ pub fn decode(s: &[u8]) -> (u32, usize) {
 
 /// Characters for which Python `str.isspace` is true.
 #[inline]
-const fn is_space(c: u32) -> bool {
+pub const fn is_space(c: u32) -> bool {
     matches!(c, 0x20 | 0x09..=0x0D | 0x1C..=0x1F | 0x85 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028
         | 0x2029 | 0x202F | 0x205F | 0x3000)
 }
@@ -448,9 +461,9 @@ fn is_punct(c: u32) -> bool {
     u8::try_from(c).is_ok_and(|b| b".,?:;!\"()".contains(&b))
 }
 
-/// `[{-~[-` -&(-+:-@/]`
+/// `[{-~[-` -&(-+:-@/]`, except for the space: padding it changes no token.
 fn is_separator(b: u8) -> bool {
-    matches!(b, b'{'..=b'~' | b'['..=b'`' | b' '..=b'&' | b'('..=b'+' | b':'..=b'@' | b'/')
+    matches!(b, b'{'..=b'~' | b'['..=b'`' | b'!'..=b'&' | b'('..=b'+' | b':'..=b'@' | b'/')
 }
 
 /// Tercom separates runs of these scripts from their surroundings. The patterns for this in
