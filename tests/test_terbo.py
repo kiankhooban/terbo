@@ -6,7 +6,7 @@ import sys
 import time
 
 import pytest
-from sacrebleu.metrics import TER
+from sacrebleu.metrics import CHRF, TER
 from sacrebleu.metrics.lib_ter import translation_edit_rate as expected_rate
 from sacrebleu.significance import PairedTest
 
@@ -212,3 +212,35 @@ def test_custom_tokenizer_needs_compat_when_normalized():
     metric.tokenizer = str.lower
     with pytest.raises(TypeError):
         metric.sentence_score("a", ["a"])
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_random_chrf(seed):
+    rng = random.Random(seed)
+    for _ in range(100):
+        fuzz.check_chrf(rng)
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"word_order": 2}, {"lowercase": True, "whitespace": True}, {"eps_smoothing": True, "beta": 1},
+    {"char_order": 0, "word_order": 2},
+])
+def test_chrf_scores_and_signatures(options):
+    want, got = CHRF(**options), terbo.CHRF(**options)
+    a, b = want.corpus_score(HYPS, REFS, n_bootstrap=50), got.corpus_score(HYPS, REFS, n_bootstrap=50)
+    assert vars(a) == vars(b)
+    assert str(want.get_signature()) == str(got.get_signature())
+    cached = pickle.loads(pickle.dumps(terbo.CHRF(**options, references=REFS)))
+    assert vars(cached.corpus_score(HYPS, None)) == vars(want.corpus_score(HYPS, REFS))
+
+
+def test_overridden_chrf_hooks_are_used():
+    def customize(base):
+        class Punctuation(base):
+            def _remove_punctuation(self, sent):
+                return sent.split()
+
+        return Punctuation(word_order=2)
+
+    want, got = customize(CHRF), customize(terbo.CHRF)
+    assert vars(want.sentence_score("a b.", ["a b ."])) == vars(got.sentence_score("a b.", ["a b ."]))

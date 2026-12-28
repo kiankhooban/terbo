@@ -5,6 +5,7 @@
 
 use hashbrown::DefaultHashBuilder;
 use std::hash::BuildHasher;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// Hash of a token. All tokens share one seed so stored hashes stay comparable.
@@ -57,16 +58,6 @@ impl Tokens {
     fn clear(&mut self) {
         self.text.clear();
         self.words.clear();
-    }
-
-    fn add_word(&mut self, start: usize, end: usize) {
-        if end > start {
-            self.words.push(Word {
-                start,
-                end,
-                hash: hash_token(&self.text[start..end]),
-            });
-        }
     }
 }
 
@@ -141,21 +132,37 @@ impl Tokenizer {
             out.text.extend_from_slice(text);
         }
         out.words.reserve(out.text.len() / 5 + 1);
-        let (mut start, mut i) = (0, 0);
-        while i < out.text.len() {
-            let b = out.text[i];
-            if !MAY_START_SPACE[b as usize] {
-                i += 1;
-                continue;
-            }
-            let (c, len) = decode(&out.text[i..]);
-            if is_space(c) {
-                out.add_word(start, i);
-                start = i + len;
-            }
-            i += len;
+        let words = &mut out.words;
+        split_words(&out.text, |range| {
+            words.push(Word {
+                start: range.start,
+                end: range.end,
+                hash: hash_token(&out.text[range]),
+            });
+        });
+    }
+}
+
+/// Calls `visit` with the position of each word, split like Python `str.split`.
+#[inline]
+pub fn split_words(text: &[u8], mut visit: impl FnMut(Range<usize>)) {
+    let (mut start, mut i) = (0, 0);
+    while i < text.len() {
+        if !MAY_START_SPACE[text[i] as usize] {
+            i += 1;
+            continue;
         }
-        out.add_word(start, out.text.len());
+        let (c, len) = decode(&text[i..]);
+        if is_space(c) {
+            if i > start {
+                visit(start..i);
+            }
+            start = i + len;
+        }
+        i += len;
+    }
+    if text.len() > start {
+        visit(start..text.len());
     }
 }
 
@@ -214,7 +221,7 @@ fn push_lowercase(c: u32, out: &mut Vec<u8>) {
     }
 }
 
-fn lowercase(text: &[u8], out: &mut Vec<u8>) {
+pub fn lowercase(text: &[u8], out: &mut Vec<u8>) {
     out.clear();
     if text.is_ascii() {
         out.extend_from_slice(text);
@@ -408,7 +415,7 @@ fn trim_end(mut text: &[u8]) -> &[u8] {
 
 /// Decodes the character at the start of `s`, surrogates included.
 #[inline]
-fn decode(s: &[u8]) -> (u32, usize) {
+pub fn decode(s: &[u8]) -> (u32, usize) {
     let low = |i: usize| u32::from(s[i] & 0x3F);
     match s[0] {
         ..0x80 => (u32::from(s[0]), 1),

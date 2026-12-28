@@ -1,3 +1,4 @@
+mod chrf;
 mod ter;
 mod tokens;
 
@@ -136,6 +137,109 @@ fn thread_count(requested: Option<usize>, bytes: usize) -> usize {
             thread::available_parallelism().map_or(1, |n| useful.min(n.get()))
         }
     })
+}
+
+/// Reference strings of each segment, lowercased if asked for.
+#[pyclass(frozen, module = "terbo._core")]
+struct ChrfReferences {
+    segments: Vec<Vec<Vec<u8>>>,
+    lowercase: bool,
+}
+
+#[pymethods]
+impl ChrfReferences {
+    #[new]
+    fn new(segments: Vec<Vec<Bound<'_, PyAny>>>, lowercase: bool) -> PyResult<Self> {
+        let prepare = |text: &Bound<'_, PyAny>| {
+            let text = Text::new(text, lowercase)?;
+            let mut out = text.to_vec();
+            if lowercase {
+                tokens::lowercase(&text, &mut out);
+            }
+            Ok(out)
+        };
+        let segments = segments
+            .iter()
+            .map(|refs| refs.iter().map(prepare).collect())
+            .collect::<PyResult<_>>()?;
+        Ok(Self {
+            segments,
+            lowercase,
+        })
+    }
+
+    fn __len__(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// [hypothesis count, reference count, matches] of each n-gram order, for each hypothesis.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (hypotheses, char_order, word_order, whitespace, factor, eps_smoothing, threads=None))]
+    fn score(
+        &self,
+        py: Python<'_>,
+        hypotheses: Vec<Bound<'_, PyAny>>,
+        char_order: usize,
+        word_order: usize,
+        whitespace: bool,
+        factor: f64,
+        eps_smoothing: bool,
+        threads: Option<usize>,
+    ) -> PyResult<Vec<Vec<u64>>> {
+        let options = chrf::Options {
+            char_order,
+            word_order,
+            whitespace,
+            factor,
+            eps_smoothing,
+        };
+        let texts = hypotheses
+            .iter()
+            .take(self.segments.len())
+            .map(|h| Text::new(h, self.lowercase))
+            .collect::<PyResult<Vec<Text>>>()?;
+        let bytes = self.segments.iter().flatten().map(Vec::len).sum::<usize>()
+            + texts.iter().map(|t| t.len()).sum::<usize>();
+        py.detach(|| {
+            parallel(
+                texts.len(),
+                thread_count(threads, bytes),
+                || (chrf::Workspace::default(), Vec::new()),
+                |(workspace, lowered), i| {
+                    let mut hyp: &[u8] = &texts[i];
+                    if self.lowercase {
+                        tokens::lowercase(hyp, lowered);
+                        hyp = lowered;
+                    }
+                    let refs = self.segments[i].iter().map(Vec::as_slice);
+                    workspace.statistics(hyp, refs, &options)
+                },
+            )
+        })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let (py, this) = (slf.py(), slf.get());
+        let segments: Vec<Vec<Bound<'py, PyBytes>>> = this
+            .segments
+            .iter()
+            .map(|refs| refs.iter().map(|r| PyBytes::new(py, r)).collect())
+            .collect();
+        let args = (segments, this.lowercase).into_bound_py_any(py)?;
+        Ok((slf.get_type().getattr(intern!(py, "_restore"))?, args))
+    }
+
+    #[staticmethod]
+    fn _restore(segments: Vec<Vec<Bound<'_, PyBytes>>>, lowercase: bool) -> Self {
+        let segments = segments
+            .iter()
+            .map(|refs| refs.iter().map(|r| r.as_bytes().to_vec()).collect())
+            .collect();
+        Self {
+            segments,
+            lowercase,
+        }
+    }
 }
 
 /// Tokenized references, one list per segment.
@@ -326,5 +430,5 @@ fn translation_edit_rate(
 #[pymodule]
 mod _core {
     #[pymodule_export]
-    use super::{References, translation_edit_rate};
+    use super::{ChrfReferences, References, translation_edit_rate};
 }

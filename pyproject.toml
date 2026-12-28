@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "terbo"
 version = "0.1.0"
-description = "Rust implementation of sacreBLEU TER"
+description = "TER and chrF of sacreBLEU in Rust"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"

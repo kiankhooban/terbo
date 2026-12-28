@@ -3,7 +3,7 @@ import random
 import sys
 import time
 
-from sacrebleu.metrics import TER
+from sacrebleu.metrics import CHRF, TER
 from sacrebleu.metrics.lib_ter import translation_edit_rate as expected_rate
 
 import terbo
@@ -80,6 +80,18 @@ def check_texts(rng):
         assert got == want, (options, segment, want, got)
 
 
+def check_chrf(rng):
+    options = {"char_order": rng.randint(1, 8), "word_order": rng.randint(0, 3), "beta": rng.choice([0, 1, 2, 3, .5]),
+               **{name: rng.random() < .5 for name in ("lowercase", "whitespace", "eps_smoothing")}}
+    n_refs = rng.randint(1, 3)
+    hyps = [random_text(rng) for _ in range(20)]
+    streams = [[hyp[:rng.randint(0, 40)] + random_text(rng) if rng.random() < .7 else random_text(rng)
+                for hyp in hyps] for _ in range(n_refs)]
+    want = CHRF(**options)._extract_corpus_statistics(hyps, streams)
+    got = terbo.CHRF(**options, threads=rng.randint(1, 3))._extract_corpus_statistics(hyps, streams)
+    assert got == want, (options, hyps, streams)
+
+
 if __name__ == "__main__":
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else None)
     end = time.monotonic() + float(sys.argv[1])
@@ -89,5 +101,6 @@ if __name__ == "__main__":
         pairs += 1
         for _ in range(5):
             check_texts(rng)
+            check_chrf(rng)
             texts += 20
-    print(f"{pairs} word list pairs and {texts} segments match")
+    print(f"{pairs} word list pairs and {texts} segments match for TER and chrF")

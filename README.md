@@ -1,16 +1,18 @@
 # terbo
 
-The [Translation Edit Rate](https://aclanthology.org/2006.amta-papers.25/) of
-[sacreBLEU](https://github.com/mjpost/sacrebleu), rewritten in Rust. Hundreds to thousands of times
-faster, with the same scores by default and without the errors sacreBLEU makes when `normalized=True`.
+[TER](https://aclanthology.org/2006.amta-papers.25/) and [chrF](https://aclanthology.org/W15-3049/)
+of [sacreBLEU](https://github.com/mjpost/sacrebleu), rewritten in Rust. TER is hundreds to thousands
+of times faster and chrF 25 to 42 times on one thread, with the same scores by default. TER also
+avoids the errors sacreBLEU makes when `normalized=True`.
 
 ```python
-from terbo import TER
+from terbo import CHRF, TER
 
 TER().corpus_score(hypotheses, [references])
+CHRF(word_order=2).corpus_score(hypotheses, [references])
 ```
 
-`terbo.TER` subclasses `sacrebleu.metrics.TER`: options, signatures, cached references, bootstrap
+Both subclass the metrics in `sacrebleu.metrics`: options, signatures, cached references, bootstrap
 resampling and paired significance tests work as before.
 
 ## Speed
@@ -28,7 +30,7 @@ Documents are 10 sentences joined together. The normalized row uses `sacrebleu_c
 
 Reproduce with `python bench/bench.py DATA --sacrebleu`. The last rows take sacreBLEU many minutes.
 
-## Scores compared with sacreBLEU
+## TER scores compared with sacreBLEU
 
 | Setting | Scores | Signature |
 |---|---|---|
@@ -68,11 +70,19 @@ Effect on WMT system scores, with `asian_support=True` for Chinese and Japanese:
 `translation_edit_rate` accepts lists of strings only. Subclasses that override tokenization or
 segment statistics are scored by the sacreBLEU code, at its speed.
 
+## chrF
+
+`CHRF` returns the statistics of sacreBLEU for every segment, tested on 30,088 WMT segments and on
+random inputs. There is nothing to correct.
+
 ## How it works
 
 sacreBLEU recomputes a beam-limited edit distance, cell by cell, for every phrase it tries to move.
 terbo stores a matrix row as two 64-bit masks and computes it with a few instructions. It skips
 moves that provably cannot beat the best one found, and stops evaluating a move once it falls behind.
+
+For chrF, the n-grams of the hypothesis form a trie. One walk of a reference through it counts the
+matches of all orders.
 
 ## Development
 
