@@ -1,3 +1,8 @@
+// Copyright 2020 Memsource (the sacreBLEU implementation)
+// Copyright 2026 Kian Khooban
+// Licensed under the Apache License, Version 2.0. Rewritten in Rust and modified from
+// sacreBLEU `metrics/lib_ter.py`.
+
 //! Translation edit rate, matching sacreBLEU `lib_ter.py` (itself modelled on Tercom).
 //!
 //! sacreBLEU fills a beam-limited edit distance matrix cell by cell for every candidate shift.

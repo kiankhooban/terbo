@@ -18,10 +18,12 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --release --locked -- -D warnings
+      - name: Check the oldest supported Rust version
+        run: rustup toolchain install 1.88 --profile minimal && cargo +1.88 check --locked
 
   wheel:
     name: ${{ matrix.os }}
@@ -31,18 +33,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: |
             3.10
             3.14
-      - uses: PyO3/maturin-action@v1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           args: --release --locked --out dist
           manylinux: auto
           rust-toolchain: stable
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.os }}
           path: dist
@@ -60,15 +62,33 @@ jobs:
             (cd installed && "$python" -m pytest -q tests && "$python" tests/fuzz.py 30)
           done
 
+  musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          args: --release --locked --out dist
+          manylinux: musllinux_1_2
+          rust-toolchain: stable
+      - name: Test on Alpine
+        run: >
+          docker run --rm -v "$PWD:/repo:ro" python:3.14-alpine sh -c
+          "pip install -q --only-binary terbo /repo/dist/*.whl pytest && cp -r /repo/tests /tests && cd /tests && python -m pytest -q ."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-musl
+          path: dist
+
   sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: PyO3/maturin-action@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
           path: dist

@@ -130,7 +130,7 @@ def test_normalization_follows_tercom(text, tokens):
     refs = metric._cache_references([[text]])
     assert b" ".join(refs.__reduce__()[1][0][0][0]).decode() == tokens
     assert metric.sentence_score(text, [text]).score == 0
-    assert "|tok:tercom-fixed|" in str(metric.get_signature())
+    assert "|tok:tercom-fixed-1|" in str(metric.get_signature())
     restored = pickle.loads(pickle.dumps(terbo.TER(True, asian_support=True, references=[[text]])))
     assert restored.corpus_score([text], None).score == 0
 
@@ -244,3 +244,47 @@ def test_overridden_chrf_hooks_are_used():
 
     want, got = customize(CHRF), customize(terbo.CHRF)
     assert vars(want.sentence_score("a b.", ["a b ."])) == vars(got.sentence_score("a b.", ["a b ."]))
+
+
+def test_patched_sacrebleu_keeps_its_scores():
+    code = """
+import sys, sacrebleu, terbo
+def scores():
+    hyps, refs = ["It is James's.", "a b c d"], [["It is James's.", "b a c d"]]
+    return [sacrebleu.corpus_ter(hyps, refs, normalized=n).score for n in (False, True)] + [
+        sacrebleu.sentence_ter(hyps[0], refs[0][:1], normalized=True).score,
+        sacrebleu.corpus_chrf(hyps, refs).score, sacrebleu.sentence_chrf(hyps[1], refs[0][1:]).score]
+before = scores()
+terbo.patch_sacrebleu()
+assert scores() == before
+assert issubclass(sacrebleu.metrics.METRICS["TER"], terbo.TER) and issubclass(sacrebleu.TER, terbo.TER)
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_command_line_matches_sacrebleu(tmp_path):
+    (tmp_path / "ref").write_text("It is James's.\nb a c d\n")
+    (tmp_path / "hyp").write_text("It is James's.\na b c d\n")
+    args = [str(tmp_path / "ref"), "-i", str(tmp_path / "hyp"), "-m", "ter", "chrf", "--ter-normalized"]
+    want, got = (subprocess.run([sys.executable, "-m", module, *args], capture_output=True, text=True, check=True).stdout
+                 for module in ("sacrebleu", "terbo"))
+    assert want == got and "TER" in got
+
+
+def test_reference_mistakes(caplog):
+    for metric in (terbo.TER(), terbo.CHRF()):
+        with pytest.raises(TypeError, match="list of reference streams"):
+            metric.corpus_score(["the cat sat", "b c"], ["the cat sat", "b c"])
+        caplog.clear()
+        metric.corpus_score(["a", "x"], [["a"]])
+        assert "only the first 1 segments" in caplog.text
+        caplog.clear()
+        metric.corpus_score(["a", "x"], [["a", "b"], ["c", None]])
+        assert not caplog.text
+
+
+def test_hooks_replaced_on_an_instance_are_used():
+    for base in (TER, CHRF):
+        want, got = base(), getattr(terbo, base.__name__)()
+        want._preprocess_segment = got._preprocess_segment = lambda sent: "x"
+        assert want.sentence_score("a", ["b"]).score == got.sentence_score("a", ["b"]).score

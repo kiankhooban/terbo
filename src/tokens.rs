@@ -1,3 +1,8 @@
+// Copyright 2020 Memsource (the sacreBLEU implementation)
+// Copyright 2026 Kian Khooban
+// Licensed under the Apache License, Version 2.0. Rewritten in Rust and modified from
+// sacreBLEU `tokenizers/tokenizer_ter.py`.
+
 //! Port of the sacreBLEU `TercomTokenizer`.
 //!
 //! Text is UTF-8 bytes. Lone surrogates, which Python strings may contain, arrive in their

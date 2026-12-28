@@ -9,7 +9,22 @@ description = "TER and chrF of sacreBLEU in Rust"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Kian Khooban" }]
+keywords = ["machine translation", "evaluation", "metrics", "TER", "chrF", "sacrebleu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing :: Linguistic",
+    "Typing :: Typed",
+]
 dependencies = ["sacrebleu==2.6.*"]
+
+[project.scripts]
+terbo = "terbo.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/kiankhooban/terbo"

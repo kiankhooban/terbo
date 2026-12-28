@@ -1,4 +1,4 @@
-"""Store sacreBLEU statistics for every system in DATA: python bench/expected.py DATA OUT"""
+"""Store sacreBLEU statistics for every system in DATA: python bench/expected.py DATA OUT PROCESSES"""
 import json
 import sys
 from concurrent.futures import ProcessPoolExecutor
