@@ -11,8 +11,11 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 dependencies = ["sacrebleu==2.6.*"]
 
+[project.urls]
+Repository = "https://github.com/kiankhooban/terbo"
+
 [project.optional-dependencies]
-test = ["pytest", "hypothesis"]
+test = ["pytest"]
 
 [tool.maturin]
 python-source = "python"

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal -c clippy -c rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked -- -D warnings
+
+  wheel:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: |
+            3.10
+            3.14
+      - uses: PyO3/maturin-action@v1
+        with:
+          args: --release --locked --out dist
+          manylinux: auto
+          rust-toolchain: stable
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist
+      - name: Test on Python 3.10 and 3.14
+        shell: bash
+        run: |
+          mkdir installed && cp -r tests installed/
+          for version in 3.10 3.14; do
+            if [ "$RUNNER_OS" = Windows ]; then
+              py -$version -m venv venv-$version && python=$PWD/venv-$version/Scripts/python
+            else
+              python$version -m venv venv-$version && python=$PWD/venv-$version/bin/python
+            fi
+            "$python" -m pip install -q dist/*.whl pytest
+            (cd installed && "$python" -m pytest -q tests && "$python" tests/fuzz.py 30)
+          done
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist

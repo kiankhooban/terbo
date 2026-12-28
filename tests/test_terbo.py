@@ -13,6 +13,8 @@ from sacrebleu.significance import PairedTest
 import terbo
 import fuzz
 
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX processes and signals")
+
 HYPS = ["The cat's on a mat, 3.5 times.", "b a c d", "", "ΑΣ ΣΑΣ İstanbul ẞ", "x's. &amp;lt; 1-2"]
 REFS = [["a cat's on the mat 3.5 times .", "a b c d", "x", "ας σας i̇stanbul ß", "x 's . < 1 - 2"],
         ["the cat is on the mat.", "d c b a", "", "ΑΣ. σας", None]]
@@ -83,6 +85,7 @@ def test_cached_references_and_pickling():
     assert pickle.loads(pickle.dumps(metric)).corpus_score(HYPS, None).score == want
 
 
+@posix_only
 def test_paired_test_in_forked_workers():
     systems = [("a", HYPS * 40), ("b", HYPS[::-1] * 40), ("c", REFS[0] * 40)]
     refs = [REFS[0] * 40]
@@ -169,6 +172,7 @@ def test_option_values():
         terbo.TER(threads=1.5)
 
 
+@posix_only
 def test_refused_threads_are_not_needed():
     code = """
 import resource, terbo
@@ -180,6 +184,7 @@ print(terbo.TER(threads=8).corpus_score(hyps, [hyps]).score, terbo.TER(threads=1
     assert done.stdout.split() == ["0.0", "0.0"], done.stderr
 
 
+@posix_only
 def test_interrupt_stops_scoring():
     rng = random.Random(0)
     refs = [" ".join(fuzz.words(rng, 400, 300)) for _ in range(500)] * 40
