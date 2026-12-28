@@ -17,6 +17,9 @@ const MAX_SHIFT_CANDIDATES: usize = 1000;
 /// grows with the square of the length.
 const MAX_TABLE_WORDS: usize = 4096;
 
+/// How often a partly evaluated shift is checked for still being able to win.
+const ROWS_PER_BOUND: usize = 8;
+
 const INF: u32 = u32::MAX / 2;
 
 /// Beam limits for one hypothesis position. Column `c` is bit `c - lo` of the row masks.
@@ -120,14 +123,16 @@ pub struct Workspace {
     stride: usize,
     bands: Vec<Band>,
     rows: Vec<Row>,
-    ops: Vec<Op>,
     /// For each reference position, how many hypothesis words are aligned at or before it.
     align: Vec<usize>,
-    /// Prefix sums of the error positions.
+    /// 1 for words that are not matched, and the prefix sums of these.
+    ref_bad: Vec<u32>,
+    hyp_bad: Vec<u32>,
     ref_err: Vec<u32>,
     hyp_err: Vec<u32>,
     candidates: [Vec<Candidate>; MAX_SHIFT_SIZE],
     shifted: Vec<u32>,
+    full_row: Vec<(u64, u64)>,
 }
 
 const NO_POS: u32 = u32::MAX;
@@ -207,6 +212,12 @@ impl Workspace {
             }
             self.hyp.push(id);
         }
+        self.align.clear();
+        self.align.resize(n_r, usize::MAX);
+        self.ref_bad.clear();
+        self.ref_bad.resize(n_r, 0);
+        self.hyp_bad.clear();
+        self.hyp_bad.resize(self.hyp.len(), 0);
         (self.hyp.len().max(n_r) - common) as u32
     }
 
@@ -216,13 +227,13 @@ impl Workspace {
         if ratio / 2.0 > BEAM_WIDTH as f64 {
             return Beam::Wide;
         }
-        self.bands.clear();
+        if n_r < BEAM_WIDTH {
+            return Beam::Full;
+        }
         let mut prev = Band { lo: 1, ..Band::default() };
-        for i in 0..=n_h {
-            if i == 0 {
-                self.bands.push(prev);
-                continue;
-            }
+        self.bands.clear();
+        self.bands.push(prev);
+        for i in 1..=n_h {
             let center = (i as f64 * ratio).floor() as usize;
             let min_col = center.saturating_sub(BEAM_WIDTH);
             let max_col = if i == n_h { n_r } else { n_r.min(center + BEAM_WIDTH - 1) };
@@ -242,7 +253,7 @@ impl Workspace {
             self.bands.push(band);
             prev = band;
         }
-        if n_r < BEAM_WIDTH { Beam::Full } else { Beam::Window }
+        Beam::Window
     }
 
     /// Bit `k` is set where reference word `lo - 1 + k` equals `word`.
@@ -271,15 +282,17 @@ impl Workspace {
     fn step<const BEAM: u8>(&self, prev: &Row, i: usize, word: u32) -> Row {
         let (mut pos, mut neg) = (prev.pos, prev.neg);
         let windowed = BEAM == Beam::Window as u8;
-        let band = &self.bands[i];
+        let band;
         let mut eq;
         if windowed {
+            band = self.bands[i];
             pos = !(!pos >> band.shift);
             neg >>= band.shift;
             pos &= !u64::from(band.closed_left);
             neg |= u64::from(band.closed_left);
             eq = self.match_mask(word, band.lo) & band.diag;
         } else {
+            band = Band { lo: 1, top: self.reference.len() as u32 - 1, ..Band::default() };
             eq = self.masks[word as usize * self.stride];
         }
         eq |= neg;
@@ -303,7 +316,9 @@ impl Workspace {
         self.rows.truncate(from + 1);
         if from == 0 {
             self.rows.clear();
-            self.rows.push(Row { pos: !0, value: self.bands[1].max_col as u32, ..Row::default() });
+            let max_col =
+                if BEAM == Beam::Window as u8 { self.bands[1].max_col } else { self.reference.len() };
+            self.rows.push(Row { pos: !0, value: max_col as u32, ..Row::default() });
         }
         for i in from + 1..=n_h {
             let row = self.step::<BEAM>(&self.rows[i - 1], i, self.hyp[i - 1]);
@@ -318,8 +333,10 @@ impl Workspace {
         if col == 0 {
             return Op::Del;
         }
-        let band = &self.bands[i];
+        let mut lo = 1;
         if BEAM == Beam::Window as u8 {
+            let band = &self.bands[i];
+            lo = band.lo;
             if i > 1 && col > self.bands[i - 1].max_col + 1 {
                 return Op::Ins;
             }
@@ -327,7 +344,7 @@ impl Workspace {
                 return Op::Del;
             }
         }
-        let (row, bit) = (&self.rows[i], col - band.lo);
+        let (row, bit) = (&self.rows[i], col - lo);
         if self.hyp[i - 1] == self.reference[col - 1] {
             Op::Match
         } else if row.diag_zero >> bit & 1 == 0 {
@@ -339,35 +356,46 @@ impl Workspace {
         }
     }
 
-    fn trace<const BEAM: u8>(&mut self) {
-        self.ops.clear();
+    /// Walks back through the matrix and updates the alignment and error positions.
+    ///
+    /// Rows up to `unchanged` are the same as in the previous walk, so once the new path meets
+    /// the old one there, the rest is already in place.
+    fn align_words<const BEAM: u8>(&mut self, unchanged: usize) {
         let (mut i, mut col) = (self.hyp.len(), self.reference.len());
         while i > 0 || col > 0 {
+            if i <= unchanged && col > 0 && self.align[col - 1] == i {
+                break;
+            }
             let op = self.trace_op::<BEAM>(i, col);
-            i -= usize::from(op != Op::Ins);
-            col -= usize::from(op != Op::Del);
-            self.ops.push(op);
+            self.record(op, &mut i, &mut col);
+        }
+        self.sum_errors();
+    }
+
+    /// Stores one step of the path and moves to its predecessor.
+    #[inline(always)]
+    fn record(&mut self, op: Op, i: &mut usize, col: &mut usize) {
+        let error = u32::from(op != Op::Match);
+        if op != Op::Del {
+            self.align[*col - 1] = *i;
+            self.ref_bad[*col - 1] = error;
+            *col -= 1;
+        }
+        if op != Op::Ins {
+            self.hyp_bad[*i - 1] = error;
+            *i -= 1;
         }
     }
 
-    fn align_from_ops(&mut self) {
-        self.align.clear();
-        self.ref_err.clear();
-        self.hyp_err.clear();
-        self.ref_err.push(0);
-        self.hyp_err.push(0);
-        let (mut hyp_errors, mut ref_errors) = (0, 0);
-        for &op in self.ops.iter().rev() {
-            let error = u32::from(op != Op::Match);
-            if op != Op::Ins {
-                hyp_errors += error;
-                self.hyp_err.push(hyp_errors);
-            }
-            if op != Op::Del {
-                ref_errors += error;
-                self.ref_err.push(ref_errors);
-                self.align.push(self.hyp_err.len() - 1);
-            }
+    fn sum_errors(&mut self) {
+        for (bad, sums) in [(&self.hyp_bad, &mut self.hyp_err), (&self.ref_bad, &mut self.ref_err)] {
+            sums.clear();
+            sums.push(0);
+            let mut sum = 0;
+            sums.extend(bad.iter().map(|b| {
+                sum += b;
+                sum
+            }));
         }
     }
 
@@ -376,6 +404,9 @@ impl Workspace {
         self.candidates.iter_mut().for_each(Vec::clear);
         let (n_h, n_r) = (self.hyp.len(), self.reference.len());
         for start_h in 0..n_h {
+            if self.hyp_err[start_h] == self.hyp_err[n_h.min(start_h + MAX_SHIFT_SIZE)] {
+                continue;
+            }
             let mut at = self.first[self.hyp[start_h] as usize];
             while at != NO_POS {
                 let start_r = at as usize;
@@ -385,6 +416,9 @@ impl Workspace {
                 }
                 if start_r > start_h + MAX_SHIFT_DIST {
                     break;
+                }
+                if self.ref_err[start_r] == self.ref_err[n_r.min(start_r + MAX_SHIFT_SIZE)] {
+                    continue;
                 }
                 let longest = MAX_SHIFT_SIZE.min(n_h - start_h).min(n_r - start_r);
                 let hyp_base = self.hyp_err[start_h];
@@ -420,9 +454,9 @@ impl Workspace {
         true
     }
 
-    /// Edit distance after applying a shift, reusing the rows it leaves unchanged.
+    /// How much a shift lowers the edit distance, or `None` if by less than `needed`.
     #[inline]
-    fn shifted_distance<const BEAM: u8>(&self, shift: &Rotation, current: u32) -> u32 {
+    fn shift_gain<const BEAM: u8>(&self, shift: &Rotation, current: u32, needed: u32) -> Option<u32> {
         let mut row = self.rows[shift.begin];
         let mut i = shift.begin;
         let moved = [&self.hyp[shift.mid..shift.end], &self.hyp[shift.begin..shift.mid]];
@@ -430,15 +464,51 @@ impl Workspace {
             i += 1;
             row = self.step::<BEAM>(&row, i, word);
         }
-        for &word in &self.hyp[shift.end..] {
+        let full_top = self.reference.len() as u32 - 1;
+        // From here on the words are the same as before the shift, so the final gain is at most
+        // the largest gain in this row.
+        for (k, &word) in self.hyp[shift.end..].iter().enumerate() {
             let old = &self.rows[i];
             if row.pos == old.pos && row.neg == old.neg {
-                return current + row.value - old.value;
+                return old.value.checked_sub(row.value).filter(|&gain| gain >= needed);
+            }
+            let top = if BEAM == Beam::Window as u8 { self.bands[i].top } else { full_top };
+            if k % ROWS_PER_BOUND == 0 && max_row_gain(old, &row, top) < needed as i32 {
+                return None;
             }
             i += 1;
             row = self.step::<BEAM>(&row, i, word);
         }
-        row.value
+        current.checked_sub(row.value).filter(|&gain| gain >= needed)
+    }
+
+    /// Edit distance without a beam.
+    fn full_distance(&mut self) -> u32 {
+        let n_r = self.reference.len();
+        let blocks = n_r.div_ceil(64);
+        let last = (n_r - 1) % 64;
+        self.full_row.clear();
+        self.full_row.resize(blocks, (!0, 0));
+        let mut value = n_r as u32;
+        for &word in &self.hyp {
+            let base = word as usize * self.stride;
+            let (mut pos_in, mut neg_in) = (1, 0);
+            for (block, (pos, neg)) in self.full_row.iter_mut().enumerate() {
+                let eq = self.masks[base + block] | neg_in;
+                let diag_zero = ((eq & *pos).wrapping_add(*pos) ^ *pos) | eq | *neg;
+                let down_pos = *neg | !(diag_zero | *pos);
+                let down_neg = diag_zero & *pos;
+                if block + 1 == blocks {
+                    value += (down_pos >> last & 1) as u32;
+                    value -= (down_neg >> last & 1) as u32;
+                }
+                let down = (down_pos << 1) | pos_in;
+                *pos = (down_neg << 1) | neg_in | !(diag_zero | down);
+                *neg = down & diag_zero;
+                (pos_in, neg_in) = (down_pos >> 63, down_neg >> 63);
+            }
+        }
+        value
     }
 
     fn search<const BEAM: u8>(&mut self, floor: u32) -> u32 {
@@ -447,8 +517,13 @@ impl Workspace {
         let (mut shifts, mut checked, mut dirty_from) = (0, 0, 0);
         loop {
             let current = if wide {
-                self.ops.clear();
-                wide_distance(&self.hyp, &self.reference, Some(&mut self.ops))
+                let (distance, ops) = wide_distance(&self.hyp, &self.reference);
+                let (mut i, mut col) = (n_h, n_r);
+                for op in ops {
+                    self.record(op, &mut i, &mut col);
+                }
+                self.sum_errors();
+                distance
             } else {
                 self.fill_rows::<BEAM>(dirty_from);
                 self.rows[n_h].value
@@ -457,17 +532,18 @@ impl Workspace {
                 return shifts + current;
             }
             if !wide {
-                self.trace::<BEAM>();
+                self.align_words::<BEAM>(dirty_from);
             }
-            self.align_from_ops();
             if !self.collect_candidates(&mut checked) {
                 return shifts + current;
             }
 
-            // The gain bound of a shift holds for the exact distance. A path of this cost cannot
-            // leave the beam, so the beam distance is exact.
+            // The gain bound of a shift holds for exact distances. A path cheap enough cannot leave
+            // the beam. Otherwise compare with the distance computed without a beam.
             let exact = BEAM == Beam::Full as u8
-                || (!wide && current as usize + n_h.abs_diff(n_r) < 2 * BEAM_WIDTH - 2);
+                || (!wide
+                    && (current as usize + n_h.abs_diff(n_r) < 2 * BEAM_WIDTH - 2
+                        || (n_r <= MAX_TABLE_WORDS && self.full_distance() == current)));
             let max_gain = current - floor;
             let mut best: Option<(u32, Candidate, usize)> = None;
             for len in (1..=MAX_SHIFT_SIZE).rev() {
@@ -476,28 +552,26 @@ impl Workspace {
                     let bound = if exact { max_gain.min(shift.max_gain()) } else { max_gain };
                     // sacreBLEU prefers the largest gain, then the longest, earliest shift with
                     // the earliest target. Lengths are visited in decreasing order.
-                    let wins = |gain: u32| match best {
-                        None => gain > 0,
+                    let needed = match best {
+                        None => 1,
                         Some((g, b, l)) => {
-                            gain > g
-                                || (gain == g
-                                    && l == len
-                                    && (c.start, c.target) < (b.start, b.target))
+                            let wins_tie = l == len && (c.start, c.target) < (b.start, b.target);
+                            g + u32::from(!wins_tie)
                         }
                     };
-                    if !wins(bound) {
+                    if bound < needed {
                         continue;
                     }
-                    let distance = if wide {
+                    let gain = if wide {
                         self.shifted.clear();
                         self.shifted.extend_from_slice(&self.hyp);
                         self.shifted[shift.begin..shift.end].rotate_left(shift.mid - shift.begin);
-                        wide_distance(&self.shifted, &self.reference, None)
+                        let (distance, _) = wide_distance(&self.shifted, &self.reference);
+                        current.checked_sub(distance).filter(|&gain| gain >= needed)
                     } else {
-                        self.shifted_distance::<BEAM>(&shift, current)
+                        self.shift_gain::<BEAM>(&shift, current, needed)
                     };
-                    let gain = current.saturating_sub(distance);
-                    if wins(gain) {
+                    if let Some(gain) = gain {
                         best = Some((gain, c, len));
                     }
                 }
@@ -513,13 +587,28 @@ impl Workspace {
     }
 }
 
+/// Largest `old - new` over the columns of two rows, `top` being the bit of the last column.
+fn max_row_gain(old: &Row, new: &Row, top: u32) -> i32 {
+    let mut gain = old.value as i32 - new.value as i32;
+    let mut max = gain;
+    let mut differs = ((old.pos ^ new.pos) | (old.neg ^ new.neg)) & !((!0 << top) << 1);
+    while differs != 0 {
+        let bit = 63 - differs.leading_zeros();
+        differs ^= 1 << bit;
+        let delta = |row: &Row| (row.pos >> bit & 1) as i32 - (row.neg >> bit & 1) as i32;
+        gain -= delta(old) - delta(new);
+        max = max.max(gain);
+    }
+    max
+}
+
 fn low_bits(n: usize) -> u64 {
     if n >= 64 { !0 } else { (1 << n) - 1 }
 }
 
-/// Cell-by-cell beam edit distance for beams wider than the 64-column window. Appends the
-/// operations, last first, when `ops` is given.
-fn wide_distance(hyp: &[u32], reference: &[u32], ops: Option<&mut Vec<Op>>) -> u32 {
+/// Cell-by-cell beam edit distance for beams wider than the 64-column window, and the
+/// operations, last first.
+fn wide_distance(hyp: &[u32], reference: &[u32]) -> (u32, Vec<Op>) {
     let (n_h, n_r) = (hyp.len(), reference.len());
     let width = n_r + 1;
     let ratio = n_r as f64 / n_h as f64;
@@ -553,14 +642,13 @@ fn wide_distance(hyp: &[u32], reference: &[u32], ops: Option<&mut Vec<Op>>) -> u
             dist[i * width + col] = cell;
         }
     }
-    if let Some(ops) = ops {
-        let (mut i, mut col) = (n_h, n_r);
-        while i > 0 || col > 0 {
-            let op = dist[i * width + col].1;
-            i -= usize::from(op != Op::Ins);
-            col -= usize::from(op != Op::Del);
-            ops.push(op);
-        }
+    let mut ops = Vec::with_capacity(n_h + n_r);
+    let (mut i, mut col) = (n_h, n_r);
+    while i > 0 || col > 0 {
+        let op = dist[i * width + col].1;
+        i -= usize::from(op != Op::Ins);
+        col -= usize::from(op != Op::Del);
+        ops.push(op);
     }
-    dist[width * (n_h + 1) - 1].0
+    (dist[width * (n_h + 1) - 1].0, ops)
 }

@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use ter::Workspace;
-use tokens::{Scratch, Tokenizer, Tokens};
+use tokens::{Scratch, Tokenizer, Tokens, can_lowercase};
 
 /// Segments handed to a thread at a time.
 const CHUNK: usize = 16;
@@ -35,13 +35,12 @@ impl Deref for Text {
 }
 
 impl Text {
-    /// `lower` applies to non-ASCII text only. That is left to Python because the result depends
-    /// on the Unicode version of the interpreter.
+    /// With `lower`, text the tokenizer cannot lowercase itself is lowercased by Python.
     fn new(s: &Bound<'_, PyAny>, lower: bool) -> PyResult<Self> {
         let py = s.py();
         let mut s = s.cast::<PyString>()?.clone();
         match s.to_str() {
-            Ok(text) if text.is_ascii() || !lower => return Ok(Self::Shared(s.try_into()?)),
+            Ok(text) if !lower || can_lowercase(text) => return Ok(Self::Shared(s.try_into()?)),
             Err(e) if !e.is_instance_of::<PyUnicodeEncodeError>(py) => return Err(e),
             _ => {}
         }

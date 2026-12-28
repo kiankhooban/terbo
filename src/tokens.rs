@@ -13,42 +13,47 @@ pub fn hash_token(word: &[u8]) -> u64 {
     STATE.get_or_init(DefaultHashBuilder::default).hash_one(word)
 }
 
+struct Word {
+    start: usize,
+    end: usize,
+    hash: u64,
+}
+
 #[derive(Default)]
 pub struct Tokens {
     text: Vec<u8>,
-    /// End offset and hash of each token.
-    ends: Vec<(usize, u64)>,
+    words: Vec<Word>,
 }
 
 impl Tokens {
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.words.len()
     }
 
     #[inline]
     pub fn get(&self, i: usize) -> &[u8] {
-        let start = if i == 0 { 0 } else { self.ends[i - 1].0 };
-        &self.text[start..self.ends[i].0]
+        let word = &self.words[i];
+        &self.text[word.start..word.end]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], u64)> {
-        (0..self.len()).map(|i| (self.get(i), self.ends[i].1))
+        self.words.iter().map(|w| (&self.text[w.start..w.end], w.hash))
     }
 
     pub fn push(&mut self, word: &[u8]) {
+        let start = self.text.len();
         self.text.extend_from_slice(word);
-        self.ends.push((self.text.len(), hash_token(word)));
+        self.words.push(Word { start, end: self.text.len(), hash: hash_token(word) });
     }
 
     fn clear(&mut self) {
         self.text.clear();
-        self.ends.clear();
+        self.words.clear();
     }
 
-    fn finish_word(&mut self) {
-        let start = self.ends.last().map_or(0, |e| e.0);
-        if self.text.len() > start {
-            self.ends.push((self.text.len(), hash_token(&self.text[start..])));
+    fn add_word(&mut self, start: usize, end: usize) {
+        if end > start {
+            self.words.push(Word { start, end, hash: hash_token(&self.text[start..end]) });
         }
     }
 }
@@ -63,15 +68,27 @@ pub struct Tokenizer {
 
 /// Buffers for the normalization passes.
 #[derive(Default)]
-pub struct Scratch(Vec<u8>, Vec<u8>);
+pub struct Scratch {
+    current: Vec<u8>,
+    other: Vec<u8>,
+    lowered: Vec<u8>,
+}
 
 impl Tokenizer {
-    /// Tokenizes `text` into `out`. Lowercases ASCII only: the caller lowercases other text.
+    /// Tokenizes `text` into `out`. Text that fails `can_lowercase` must already be lowercase if
+    /// this tokenizer is case-insensitive.
     pub fn tokenize(&self, text: &[u8], scratch: &mut Scratch, out: &mut Tokens) {
         out.clear();
         if self.normalized {
-            normalize(text, !self.case_sensitive, self.asian_support, scratch);
-            self.split(&scratch.0, false, out);
+            let mut text = trim_end(text);
+            let mut lowered = std::mem::take(&mut scratch.lowered);
+            if !self.case_sensitive {
+                lowercase(text, &mut lowered);
+                text = &lowered;
+            }
+            normalize(text, self.asian_support, scratch);
+            scratch.lowered = lowered;
+            self.split(&scratch.current, false, out);
         } else {
             self.split(text, !self.case_sensitive, out);
         }
@@ -82,45 +99,132 @@ impl Tokenizer {
     pub fn tokenize_reference(&self, text: &[u8], scratch: &mut Scratch, out: &mut Tokens) {
         self.tokenize(text, scratch, out);
         if self.normalized {
-            let words: Vec<&[u8]> = (0..out.len()).map(|i| out.get(i)).collect();
+            let words: Vec<&[u8]> = out.iter().map(|(word, _)| word).collect();
             let joined = words.join(&b' ');
             self.tokenize(&joined, scratch, out);
         }
     }
 
     fn split(&self, text: &[u8], lower: bool, out: &mut Tokens) {
-        let mut i = 0;
-        while i < text.len() {
-            let b = text[i];
-            if b < 0x80 {
-                i += 1;
-                if is_ascii_space(b) {
-                    out.finish_word();
-                } else if !(self.no_punct && is_punct(b)) {
-                    out.text.push(if lower { b.to_ascii_lowercase() } else { b });
+        if self.no_punct {
+            out.text.reserve(text.len());
+            let mut i = 0;
+            while i < text.len() {
+                let (c, len) = decode(&text[i..]);
+                if lower && c < LOWERCASE_LIMIT {
+                    if !is_punct(c) {
+                        push_lowercase(c, &mut out.text);
+                    }
+                } else if !(is_punct(c) || self.asian_support && is_asian_punct(c)) {
+                    out.text.extend_from_slice(&text[i..i + len]);
                 }
+                i += len;
+            }
+        } else if lower {
+            lowercase(text, &mut out.text);
+        } else {
+            out.text.extend_from_slice(text);
+        }
+        out.words.reserve(out.text.len() / 5 + 1);
+        let (mut start, mut i) = (0, 0);
+        while i < out.text.len() {
+            let b = out.text[i];
+            if !MAY_START_SPACE[b as usize] {
+                i += 1;
                 continue;
             }
-            let (c, len) = decode(&text[i..]);
-            if is_wide_space(c) {
-                out.finish_word();
-            } else if !(self.no_punct && self.asian_support && is_asian_punct(c)) {
-                out.text.extend_from_slice(&text[i..i + len]);
+            let (c, len) = decode(&out.text[i..]);
+            if is_space(c) {
+                out.add_word(start, i);
+                start = i + len;
             }
             i += len;
         }
-        out.finish_word();
+        out.add_word(start, out.text.len());
     }
 }
 
-/// Leaves the normalized text in `scratch.0`.
-fn normalize(text: &[u8], lower: bool, asian: bool, scratch: &mut Scratch) {
-    let Scratch(a, b) = scratch;
+/// First bytes of the encoded whitespace characters.
+const MAY_START_SPACE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 0x80 {
+        table[b] = is_space(b as u32);
+        b += 1;
+    }
+    table[0xC2] = true;
+    table[0xE1] = true;
+    table[0xE2] = true;
+    table[0xE3] = true;
+    table
+};
+
+/// Characters from here on are left unchanged by `lowercase`.
+const LOWERCASE_LIMIT: u32 = 0x530;
+
+/// Whether `lowercase` gives the same result as Python `str.lower`.
+///
+/// Covers Latin, Greek, Cyrillic, scripts without case, punctuation and CJK. The other characters
+/// have lowercase forms past `LOWERCASE_LIMIT` or depend on the Unicode version of the
+/// interpreter. A capital sigma is only covered before a letter, where it cannot be word-final.
+pub fn can_lowercase(text: &str) -> bool {
+    if text.is_ascii() {
+        return true;
+    }
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let covered = match c {
+            'Σ' => chars.peek().is_some_and(|n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ω' | 'ά'..='ώ')),
+            '\0'..='\u{12F}' | '\u{131}'..='\u{24F}' | '\u{370}'..='\u{52F}' => true,
+            '\u{590}'..='\u{109F}' | '\u{2000}'..='\u{20FF}' | '\u{2E80}'..='\u{A3FF}' => true,
+            '\u{AC00}'..='\u{D7A3}' | '\u{FF00}'..='\u{FF20}' | '\u{FF3B}'..='\u{FFEF}' => true,
+            _ => false,
+        };
+        if !covered {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_lowercase(c: u32, out: &mut Vec<u8>) {
+    if c < 0x80 {
+        out.push((c as u8).to_ascii_lowercase());
+        return;
+    }
+    for lower in char::from_u32(c).into_iter().flat_map(char::to_lowercase) {
+        out.extend_from_slice(lower.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+}
+
+fn lowercase(text: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    if text.is_ascii() {
+        out.extend_from_slice(text);
+        out.make_ascii_lowercase();
+        return;
+    }
+    out.reserve(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let (c, len) = decode(&text[i..]);
+        if c < LOWERCASE_LIMIT {
+            push_lowercase(c, out);
+        } else {
+            out.extend_from_slice(&text[i..i + len]);
+        }
+        i += len;
+    }
+}
+
+/// Leaves the normalized text in `scratch.current`.
+fn normalize(text: &[u8], asian: bool, scratch: &mut Scratch) {
+    let Scratch { current: a, other: b, .. } = scratch;
 
     // Join lines and decode the XML entities, `&amp;` before `&lt;` and `&gt;`.
     a.clear();
     a.push(b' ');
-    let mut rest = trim_end(text);
+    let mut rest = text;
     while let [first, tail @ ..] = rest {
         rest = tail;
         match *first {
@@ -128,7 +232,7 @@ fn normalize(text: &[u8], lower: bool, asian: bool, scratch: &mut Scratch) {
                 [b'-', after @ ..] => rest = after,
                 _ => a.push(b' '),
             },
-            c => a.push(if lower { c.to_ascii_lowercase() } else { c }),
+            c => a.push(c),
         }
     }
     a.push(b' ');
@@ -224,52 +328,44 @@ fn normalize(text: &[u8], lower: bool, asian: bool, scratch: &mut Scratch) {
 /// Strips what `str.rstrip` strips.
 fn trim_end(mut text: &[u8]) -> &[u8] {
     while let Some(&last) = text.last() {
-        let len = if last < 0x80 {
-            if !is_ascii_space(last) {
-                break;
-            }
-            1
+        let start = if last < 0x80 {
+            text.len() - 1
         } else {
-            let start = text.iter().rposition(|b| b & 0xC0 != 0x80).unwrap_or(0);
-            if !is_wide_space(decode(&text[start..]).0) {
-                break;
-            }
-            text.len() - start
+            text.iter().rposition(|b| b & 0xC0 != 0x80).unwrap_or(0)
         };
-        text = &text[..text.len() - len];
+        if !is_space(decode(&text[start..]).0) {
+            break;
+        }
+        text = &text[..start];
     }
     text
 }
 
-/// Decodes the multi-byte character at the start of `s`, surrogates included.
+/// Decodes the character at the start of `s`, surrogates included.
 #[inline]
 fn decode(s: &[u8]) -> (u32, usize) {
     let low = |i: usize| u32::from(s[i] & 0x3F);
     match s[0] {
-        ..0xE0 => (u32::from(s[0] & 0x1F) << 6 | low(1), 2),
+        ..0x80 => (u32::from(s[0]), 1),
+        0x80..0xE0 => (u32::from(s[0] & 0x1F) << 6 | low(1), 2),
         0xE0..0xF0 => (u32::from(s[0] & 0x0F) << 12 | low(1) << 6 | low(2), 3),
         _ => (u32::from(s[0] & 0x07) << 18 | low(1) << 12 | low(2) << 6 | low(3), 4),
     }
 }
 
-/// ASCII characters for which Python `str.isspace` is true.
-#[inline(always)]
-fn is_ascii_space(b: u8) -> bool {
-    matches!(b, b' ' | 0x09..=0x0D | 0x1C..=0x1F)
-}
-
-/// Non-ASCII characters for which Python `str.isspace` is true.
+/// Characters for which Python `str.isspace` is true.
 #[inline]
-fn is_wide_space(c: u32) -> bool {
-    matches!(c, 0x85 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000)
+const fn is_space(c: u32) -> bool {
+    matches!(c, 0x20 | 0x09..=0x0D | 0x1C..=0x1F | 0x85 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028
+        | 0x2029 | 0x202F | 0x205F | 0x3000)
 }
 
 fn is_stop(b: u8) -> bool {
     matches!(b, b'.' | b',')
 }
 
-fn is_punct(b: u8) -> bool {
-    matches!(b, b'.' | b',' | b'?' | b':' | b';' | b'!' | b'"' | b'(' | b')')
+fn is_punct(c: u32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b".,?:;!\"()".contains(&b))
 }
 
 /// `[{-~[-` -&(-+:-@/]`

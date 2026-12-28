@@ -14,6 +14,7 @@ ALPHABETS = [
     " \t\n\x1c\x1f\x0b\x85\xa0\u2003\u3000\u200bab",
     "\u3042\u30a2\u31f0\u4e00\u3400\u3201\u3f22\u3f23\u3002\uff0e\uff0c\u30fb a.",
     "\u0130\u03a3\u03c3\u00df\u01c5\U00010400 aA'",
+    "\u03a3\u03c3\u0391\u03b1\u03ce\u0301\u00ad.' aA",
     "\ud800\udfff\U0010ffff aA.",
     "".join(map(chr, range(32, 127))),
 ]
