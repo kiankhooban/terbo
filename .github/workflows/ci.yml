@@ -93,3 +93,19 @@ jobs:
         with:
           name: sdist
           path: dist
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, wheel, musl, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/terbo/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
