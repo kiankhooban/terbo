@@ -297,3 +297,14 @@ def test_hooks_replaced_on_an_instance_are_used():
         want, got = base(), getattr(terbo, base.__name__)()
         want._preprocess_segment = got._preprocess_segment = lambda sent: "x"
         assert want.sentence_score("a", ["b"]).score == got.sentence_score("a", ["b"]).score
+
+
+@pytest.mark.parametrize("length", [63, 64, 65, 128, 511, 512, 513, 2000])
+def test_chrf_lengths(length):
+    rng = random.Random(length)
+    for alphabet in ("ab", "abcdefgh .", "\u3042\u4e00\U0001f600a "):
+        hyp = "".join(rng.choices(alphabet, k=length))
+        refs = [hyp[length // 3:] + hyp[:length // 3], "".join(rng.choices(alphabet, k=length + 70)), hyp[:5]]
+        for options in ({"whitespace": True}, {"whitespace": True, "word_order": 2}, {"char_order": 7, "word_order": 3}):
+            want, got = CHRF(**options), terbo.CHRF(**options)
+            assert vars(want.sentence_score(hyp, refs)) == vars(got.sentence_score(hyp, refs))

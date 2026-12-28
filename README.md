@@ -2,7 +2,7 @@
 
 [TER](https://aclanthology.org/2006.amta-papers.25/) and [chrF](https://aclanthology.org/W15-3049/)
 of [sacreBLEU](https://github.com/mjpost/sacrebleu), rewritten in Rust. TER is hundreds to thousands
-of times faster, chrF about 20 to 27 times on one thread.
+of times faster, chrF 27 to 63 times on one thread.
 
 Scores are the same as those of sacreBLEU 2.6, with one exception: TER with `normalized=True` is
 [corrected](#ter-with-normalizedtrue), because sacreBLEU gets it wrong. `sacrebleu_compat=True`
@@ -52,19 +52,22 @@ terbo reference.txt -i output.txt -m ter chrf
 ## Speed
 
 One WMT system output against two references, on an Intel i3-6006U (2 cores, 4 threads). Documents
-are 10 sentences joined together. sacreBLEU 2.6.0 ran once, terbo is the best of 10 runs. The
+are 10 sentences joined together. sacreBLEU 2.6.0 ran once for TER and is
+the best of 3 runs for chrF, terbo is the best of 10 runs. The
 normalized row uses `sacrebleu_compat=True`.
 
 | Input | sacreBLEU | terbo, 1 thread | terbo, 4 threads | Speedup |
 |---|---|---|---|---|
-| TER, en-de, 2037 sentences | 7.3 s | 28.0 ms | 16.0 ms | 262x / 459x |
-| TER, cs-en, 1448 sentences | 11.4 s | 22.6 ms | 11.6 ms | 502x / 980x |
-| TER, en-zh, 2037 sentences, normalized | 77.8 s | 66.5 ms | 33.2 ms | 1169x / 2344x |
-| TER, en-de, 204 documents | 414 s | 83.1 ms | 40.2 ms | 4985x / 10313x |
-| TER, cs-en, 145 documents | 939 s | 99.6 ms | 48.9 ms | 9424x / 19208x |
-
-chrF on one thread is 27 times faster than sacreBLEU on en-de sentences and 22 times on documents, with
-`word_order=2` 25 and 19 times.
+| TER, en-de, 2037 sentences | 7.3 s | 24.1 ms | 13.3 ms | 304x / 551x |
+| TER, cs-en, 1448 sentences | 11.4 s | 22.5 ms | 11.3 ms | 505x / 1005x |
+| TER, en-zh, 2037 sentences, normalized | 77.8 s | 61.5 ms | 30.3 ms | 1264x / 2566x |
+| TER, en-de, 204 documents | 414 s | 72.6 ms | 34.9 ms | 5706x / 11870x |
+| TER, cs-en, 145 documents | 939 s | 91.6 ms | 44.9 ms | 10247x / 20906x |
+| chrF, en-de, 2037 sentences | 1.54 s | 24.5 ms | 13.3 ms | 63x / 116x |
+| chrF, en-de, 204 documents | 1.34 s | 43.5 ms | 18.2 ms | 31x / 73x |
+| chrF++, en-de, 2037 sentences | 1.78 s | 35.7 ms | 17.9 ms | 50x / 99x |
+| chrF++, en-de, 204 documents | 1.51 s | 56.5 ms | 23.7 ms | 27x / 64x |
+| chrF, en-zh, 2037 sentences | 0.59 s | 9.9 ms | 6.5 ms | 59x / 90x |
 
 To reproduce: `python bench/data.py DATA`, then `python bench/bench.py DATA --sacrebleu`.
 
@@ -115,8 +118,8 @@ sacreBLEU recomputes a beam-limited edit distance, cell by cell, for every phras
 terbo stores a matrix row as two 64-bit masks and computes it with a few instructions. It skips
 moves that provably cannot beat the best one found, and stops evaluating a move once it falls behind.
 
-For chrF, the n-grams of the hypothesis form a trie. One walk of a reference through it counts the
-matches of all orders.
+For chrF, short segments are compared with 64-bit masks of the positions of each character, all
+n-gram orders at once. Longer ones use a hash table for each order.
 
 ## Development
 
