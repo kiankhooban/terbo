@@ -36,7 +36,7 @@ struct Band {
     top: u32,
     /// Bits above `max_col`.
     above: u64,
-    /// Columns whose diagonal predecessor is inside the previous row beam.
+    /// Columns whose diagonal predecessor is not past the last beam column of the previous row.
     diag: u64,
     /// The cell left of the window is outside the beam in this row and the previous one.
     closed_left: bool,
@@ -94,11 +94,23 @@ impl Rotation {
     fn new(c: Candidate, len: usize, n: usize) -> Self {
         let Candidate { start, target } = c;
         if target < start {
-            Self { begin: target, mid: start, end: start + len }
+            Self {
+                begin: target,
+                mid: start,
+                end: start + len,
+            }
         } else if target > start + len {
-            Self { begin: start, mid: start + len, end: target }
+            Self {
+                begin: start,
+                mid: start + len,
+                end: target,
+            }
         } else {
-            Self { begin: start, mid: start + len, end: (target + len).min(n) }
+            Self {
+                begin: start,
+                mid: start + len,
+                end: (target + len).min(n),
+            }
         }
     }
 
@@ -107,6 +119,16 @@ impl Rotation {
     fn max_gain(&self) -> u32 {
         2 * (self.mid - self.begin).min(self.end - self.mid) as u32
     }
+}
+
+/// Row reached after the second block of the last evaluated shift. Shifts of the same phrase to
+/// targets further right continue from here.
+#[derive(Default)]
+struct Shared {
+    begin: usize,
+    mid: usize,
+    end: usize,
+    row: Row,
 }
 
 /// Buffers reused between sentence pairs.
@@ -166,9 +188,11 @@ impl Workspace {
             let new_id = self.counts.len() as u32;
             let id = self
                 .vocab
-                .entry(hash, |&(at, _)| reference.get(at as usize) == word, |&(at, _)| {
-                    hash_token(reference.get(at as usize))
-                })
+                .entry(
+                    hash,
+                    |&(at, _)| reference.get(at as usize) == word,
+                    |&(at, _)| hash_token(reference.get(at as usize)),
+                )
                 .or_insert((i as u32, new_id))
                 .get()
                 .1;
@@ -202,7 +226,9 @@ impl Workspace {
         self.hyp.clear();
         let mut common = 0;
         for (word, hash) in hyp.iter() {
-            let found = self.vocab.find(hash, |&(at, _)| reference.get(at as usize) == word);
+            let found = self
+                .vocab
+                .find(hash, |&(at, _)| reference.get(at as usize) == word);
             let id = found.map_or(unknown, |&(_, id)| id);
             if let Some(left) = self.counts.get_mut(id as usize)
                 && *left > 0
@@ -230,13 +256,20 @@ impl Workspace {
         if n_r < BEAM_WIDTH {
             return Beam::Full;
         }
-        let mut prev = Band { lo: 1, ..Band::default() };
+        let mut prev = Band {
+            lo: 1,
+            ..Band::default()
+        };
         self.bands.clear();
         self.bands.push(prev);
         for i in 1..=n_h {
             let center = (i as f64 * ratio).floor() as usize;
             let min_col = center.saturating_sub(BEAM_WIDTH);
-            let max_col = if i == n_h { n_r } else { n_r.min(center + BEAM_WIDTH - 1) };
+            let max_col = if i == n_h {
+                n_r
+            } else {
+                n_r.min(center + BEAM_WIDTH - 1)
+            };
             let lo = min_col.max(1);
             let top = (max_col - lo) as u32;
             let band = Band {
@@ -244,10 +277,18 @@ impl Workspace {
                 max_col,
                 lo,
                 shift: (lo - prev.lo) as u32,
-                advance: if i == 1 { 0 } else { (max_col - prev.max_col) as u32 },
+                advance: if i == 1 {
+                    0
+                } else {
+                    (max_col - prev.max_col) as u32
+                },
                 top,
                 above: (!0u64 << top) << 1,
-                diag: if i == 1 { !0 } else { low_bits(prev.max_col + 2 - lo) },
+                diag: if i == 1 {
+                    !0
+                } else {
+                    low_bits(prev.max_col + 2 - lo)
+                },
                 closed_left: min_col > 0 && min_col == prev.min_col,
             };
             self.bands.push(band);
@@ -292,7 +333,11 @@ impl Workspace {
             neg |= u64::from(band.closed_left);
             eq = self.match_mask(word, band.lo) & band.diag;
         } else {
-            band = Band { lo: 1, top: self.reference.len() as u32 - 1, ..Band::default() };
+            band = Band {
+                lo: 1,
+                top: self.reference.len() as u32 - 1,
+                ..Band::default()
+            };
             eq = self.masks[word as usize * self.stride];
         }
         eq |= neg;
@@ -308,7 +353,13 @@ impl Workspace {
             new_pos |= band.above;
             new_neg &= !band.above;
         }
-        Row { pos: new_pos, neg: new_neg, diag_zero, down_pos, value }
+        Row {
+            pos: new_pos,
+            neg: new_neg,
+            diag_zero,
+            down_pos,
+            value,
+        }
     }
 
     fn fill_rows<const BEAM: u8>(&mut self, from: usize) {
@@ -316,9 +367,16 @@ impl Workspace {
         self.rows.truncate(from + 1);
         if from == 0 {
             self.rows.clear();
-            let max_col =
-                if BEAM == Beam::Window as u8 { self.bands[1].max_col } else { self.reference.len() };
-            self.rows.push(Row { pos: !0, value: max_col as u32, ..Row::default() });
+            let max_col = if BEAM == Beam::Window as u8 {
+                self.bands[1].max_col
+            } else {
+                self.reference.len()
+            };
+            self.rows.push(Row {
+                pos: !0,
+                value: max_col as u32,
+                ..Row::default()
+            });
         }
         for i in from + 1..=n_h {
             let row = self.step::<BEAM>(&self.rows[i - 1], i, self.hyp[i - 1]);
@@ -388,7 +446,10 @@ impl Workspace {
     }
 
     fn sum_errors(&mut self) {
-        for (bad, sums) in [(&self.hyp_bad, &mut self.hyp_err), (&self.ref_bad, &mut self.ref_err)] {
+        for (bad, sums) in [
+            (&self.hyp_bad, &mut self.hyp_err),
+            (&self.ref_bad, &mut self.ref_err),
+        ] {
             sums.clear();
             sums.push(0);
             let mut sum = 0;
@@ -411,44 +472,59 @@ impl Workspace {
             while at != NO_POS {
                 let start_r = at as usize;
                 at = self.next[start_r];
-                if start_r + MAX_SHIFT_DIST < start_h {
-                    continue;
-                }
                 if start_r > start_h + MAX_SHIFT_DIST {
                     break;
                 }
-                if self.ref_err[start_r] == self.ref_err[n_r.min(start_r + MAX_SHIFT_SIZE)] {
+                if start_r + MAX_SHIFT_DIST < start_h
+                    || self.ref_err[start_r] == self.ref_err[n_r.min(start_r + MAX_SHIFT_SIZE)]
+                {
                     continue;
                 }
-                let longest = MAX_SHIFT_SIZE.min(n_h - start_h).min(n_r - start_r);
-                let hyp_base = self.hyp_err[start_h];
-                let ref_base = self.ref_err[start_r];
-                let aligned = self.align[start_r];
-                for len in 1..=longest {
-                    if self.hyp[start_h + len - 1] != self.reference[start_r + len - 1] {
-                        break;
-                    }
-                    if self.hyp_err[start_h + len] == hyp_base
-                        || self.ref_err[start_r + len] == ref_base
-                        || (start_h < aligned && aligned <= start_h + len)
-                    {
-                        continue;
-                    }
-                    let mut prev = usize::MAX;
-                    let first = if start_r == 0 { 0 } else { self.align[start_r - 1] };
-                    let targets = std::iter::once(first)
-                        .chain(self.align[start_r..start_r + len].iter().copied());
-                    for target in targets {
-                        if target != prev {
-                            prev = target;
-                            *checked += 1;
-                            self.candidates[len - 1].push(Candidate { start: start_h, target });
-                        }
-                    }
-                    if *checked >= MAX_SHIFT_CANDIDATES {
-                        return false;
-                    }
+                if !self.collect_at(start_h, start_r, checked) {
+                    return false;
                 }
+            }
+        }
+        true
+    }
+
+    /// Lists the shifts of matching phrases that start at the given positions.
+    #[inline]
+    fn collect_at(&mut self, start_h: usize, start_r: usize, checked: &mut usize) -> bool {
+        let longest = MAX_SHIFT_SIZE
+            .min(self.hyp.len() - start_h)
+            .min(self.reference.len() - start_r);
+        let aligned = self.align[start_r];
+        for len in 1..=longest {
+            if self.hyp[start_h + len - 1] != self.reference[start_r + len - 1] {
+                break;
+            }
+            if self.hyp_err[start_h + len] == self.hyp_err[start_h]
+                || self.ref_err[start_r + len] == self.ref_err[start_r]
+                || (start_h < aligned && aligned <= start_h + len)
+            {
+                continue;
+            }
+            let mut prev = usize::MAX;
+            let first = if start_r == 0 {
+                0
+            } else {
+                self.align[start_r - 1]
+            };
+            let targets =
+                std::iter::once(first).chain(self.align[start_r..start_r + len].iter().copied());
+            for target in targets {
+                if target != prev {
+                    prev = target;
+                    *checked += 1;
+                    self.candidates[len - 1].push(Candidate {
+                        start: start_h,
+                        target,
+                    });
+                }
+            }
+            if *checked >= MAX_SHIFT_CANDIDATES {
+                return false;
             }
         }
         true
@@ -456,11 +532,29 @@ impl Workspace {
 
     /// How much a shift lowers the edit distance, or `None` if by less than `needed`.
     #[inline]
-    fn shift_gain<const BEAM: u8>(&self, shift: &Rotation, current: u32, needed: u32) -> Option<u32> {
-        let mut row = self.rows[shift.begin];
-        let mut i = shift.begin;
-        let moved = [&self.hyp[shift.mid..shift.end], &self.hyp[shift.begin..shift.mid]];
-        for &word in moved.into_iter().flatten() {
+    fn shift_gain<const BEAM: u8>(
+        &self,
+        shift: &Rotation,
+        current: u32,
+        needed: u32,
+        shared: &mut Shared,
+    ) -> Option<u32> {
+        if shared.begin != shift.begin || shared.mid != shift.mid || shared.end > shift.end {
+            *shared = Shared {
+                begin: shift.begin,
+                mid: shift.mid,
+                end: shift.mid,
+                row: self.rows[shift.begin],
+            };
+        }
+        let mut row = shared.row;
+        let mut i = shared.end - shift.mid + shift.begin;
+        for &word in &self.hyp[shared.end..shift.end] {
+            i += 1;
+            row = self.step::<BEAM>(&row, i, word);
+        }
+        (shared.end, shared.row) = (shift.end, row);
+        for &word in &self.hyp[shift.begin..shift.mid] {
             i += 1;
             row = self.step::<BEAM>(&row, i, word);
         }
@@ -470,16 +564,25 @@ impl Workspace {
         for (k, &word) in self.hyp[shift.end..].iter().enumerate() {
             let old = &self.rows[i];
             if row.pos == old.pos && row.neg == old.neg {
-                return old.value.checked_sub(row.value).filter(|&gain| gain >= needed);
+                return old
+                    .value
+                    .checked_sub(row.value)
+                    .filter(|&gain| gain >= needed);
             }
-            let top = if BEAM == Beam::Window as u8 { self.bands[i].top } else { full_top };
+            let top = if BEAM == Beam::Window as u8 {
+                self.bands[i].top
+            } else {
+                full_top
+            };
             if k % ROWS_PER_BOUND == 0 && max_row_gain(old, &row, top) < needed as i32 {
                 return None;
             }
             i += 1;
             row = self.step::<BEAM>(&row, i, word);
         }
-        current.checked_sub(row.value).filter(|&gain| gain >= needed)
+        current
+            .checked_sub(row.value)
+            .filter(|&gain| gain >= needed)
     }
 
     /// Edit distance without a beam.
@@ -515,6 +618,7 @@ impl Workspace {
         let wide = BEAM == Beam::Wide as u8;
         let (n_h, n_r) = (self.hyp.len(), self.reference.len());
         let (mut shifts, mut checked, mut dirty_from) = (0, 0, 0);
+        let mut exact = BEAM == Beam::Full as u8;
         loop {
             let current = if wide {
                 let (distance, ops) = wide_distance(&self.hyp, &self.reference);
@@ -540,16 +644,21 @@ impl Workspace {
 
             // The gain bound of a shift holds for exact distances. A path cheap enough cannot leave
             // the beam. Otherwise compare with the distance computed without a beam.
-            let exact = BEAM == Beam::Full as u8
+            exact = exact
                 || (!wide
                     && (current as usize + n_h.abs_diff(n_r) < 2 * BEAM_WIDTH - 2
                         || (n_r <= MAX_TABLE_WORDS && self.full_distance() == current)));
             let max_gain = current - floor;
             let mut best: Option<(u32, Candidate, usize)> = None;
+            let mut shared = Shared::default();
             for len in (1..=MAX_SHIFT_SIZE).rev() {
                 for &c in &self.candidates[len - 1] {
                     let shift = Rotation::new(c, len, n_h);
-                    let bound = if exact { max_gain.min(shift.max_gain()) } else { max_gain };
+                    let bound = if exact {
+                        max_gain.min(shift.max_gain())
+                    } else {
+                        max_gain
+                    };
                     // sacreBLEU prefers the largest gain, then the longest, earliest shift with
                     // the earliest target. Lengths are visited in decreasing order.
                     let needed = match best {
@@ -569,19 +678,21 @@ impl Workspace {
                         let (distance, _) = wide_distance(&self.shifted, &self.reference);
                         current.checked_sub(distance).filter(|&gain| gain >= needed)
                     } else {
-                        self.shift_gain::<BEAM>(&shift, current, needed)
+                        self.shift_gain::<BEAM>(&shift, current, needed, &mut shared)
                     };
                     if let Some(gain) = gain {
                         best = Some((gain, c, len));
                     }
                 }
             }
-            let Some((_, c, len)) = best else {
+            let Some((gain, c, len)) = best else {
                 return shifts + current;
             };
             let shift = Rotation::new(c, len, n_h);
             self.hyp[shift.begin..shift.end].rotate_left(shift.mid - shift.begin);
             dirty_from = shift.begin;
+            // An exact distance that drops by the most a shift allows is exact again.
+            exact = BEAM == Beam::Full as u8 || (exact && gain == shift.max_gain());
             shifts += 1;
         }
     }
@@ -619,7 +730,11 @@ fn wide_distance(hyp: &[u32], reference: &[u32]) -> (u32, Vec<Op>) {
     }
     for i in 1..=n_h {
         let center = (i as f64 * ratio).floor() as usize;
-        let end = if i == n_h { width } else { width.min(center + beam) };
+        let end = if i == n_h {
+            width
+        } else {
+            width.min(center + beam)
+        };
         for col in center.saturating_sub(beam)..end {
             let up = dist[(i - 1) * width + col].0 + 1;
             let mut cell = (INF, Op::Ins);

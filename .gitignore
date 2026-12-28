@@ -5,3 +5,6 @@ __pycache__/
 *.so
 .pytest_cache/
 .hypothesis/
+/tercom.txt
+/exp.log
+/gen

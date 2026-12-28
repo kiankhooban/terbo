@@ -2,10 +2,10 @@ mod ter;
 mod tokens;
 
 use pyo3::exceptions::{PyUnicodeEncodeError, PyZeroDivisionError};
-use pyo3::{IntoPyObjectExt, intern};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyBytes, PyList, PyString};
+use pyo3::{IntoPyObjectExt, intern};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -83,14 +83,21 @@ fn parallel<T: Send, S>(
                 return done;
             }
             let end = n.min(start + CHUNK);
-            done.push((start, (start..end).map(|i| job(&mut state, i)).collect::<Vec<T>>()));
+            done.push((
+                start,
+                (start..end).map(|i| job(&mut state, i)).collect::<Vec<T>>(),
+            ));
         }
     };
     let mut chunks = thread::scope(|scope| {
         let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
         let mut chunks = work();
         for helper in helpers {
-            chunks.extend(helper.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            chunks.extend(
+                helper
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            );
         }
         chunks
     });
@@ -101,12 +108,16 @@ fn parallel<T: Send, S>(
 fn thread_count(requested: Option<usize>, bytes: usize) -> usize {
     requested.unwrap_or_else(|| {
         let useful = bytes / BYTES_PER_THREAD + 1;
-        if useful == 1 { 1 } else { thread::available_parallelism().map_or(1, |n| useful.min(n.get())) }
+        if useful == 1 {
+            1
+        } else {
+            thread::available_parallelism().map_or(1, |n| useful.min(n.get()))
+        }
     })
 }
 
 /// Tokenized references, one list per segment.
-#[pyclass(frozen, module = "fastter._core")]
+#[pyclass(frozen, module = "terbo._core")]
 struct References {
     segments: Vec<Vec<Tokens>>,
     tokenizer: Tokenizer,
@@ -117,7 +128,8 @@ struct References {
 impl References {
     /// `segments` holds the reference strings of each segment.
     #[new]
-    #[pyo3(signature = (segments, normalized, no_punct, asian_support, case_sensitive, threads=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (segments, normalized, no_punct, asian_support, case_sensitive, fixed=false, threads=None))]
     fn new(
         py: Python<'_>,
         segments: Vec<Vec<Bound<'_, PyAny>>>,
@@ -125,27 +137,43 @@ impl References {
         no_punct: bool,
         asian_support: bool,
         case_sensitive: bool,
+        fixed: bool,
         threads: Option<usize>,
     ) -> PyResult<Self> {
-        let tokenizer = Tokenizer { normalized, no_punct, asian_support, case_sensitive };
+        let tokenizer = Tokenizer {
+            normalized,
+            no_punct,
+            asian_support,
+            case_sensitive,
+            fixed,
+        };
         let texts = segments
             .iter()
             .map(|refs| refs.iter().map(|r| Text::new(r, !case_sensitive)).collect())
             .collect::<PyResult<Vec<Vec<Text>>>>()?;
         let bytes = texts.iter().flatten().map(|t| t.len()).sum();
         let segments = py.detach(|| {
-            parallel(texts.len(), thread_count(threads, bytes), Scratch::default, |scratch, i| {
-                texts[i]
-                    .iter()
-                    .map(|text| {
-                        let mut tokens = Tokens::default();
-                        tokenizer.tokenize_reference(text, scratch, &mut tokens);
-                        tokens
-                    })
-                    .collect()
-            })
+            parallel(
+                texts.len(),
+                thread_count(threads, bytes),
+                Scratch::default,
+                |scratch, i| {
+                    texts[i]
+                        .iter()
+                        .map(|text| {
+                            let mut tokens = Tokens::default();
+                            tokenizer.tokenize_reference(text, scratch, &mut tokens);
+                            tokens
+                        })
+                        .collect()
+                },
+            )
         });
-        Ok(Self { segments, tokenizer, bytes })
+        Ok(Self {
+            segments,
+            tokenizer,
+            bytes,
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -190,7 +218,10 @@ impl References {
         stats
             .into_iter()
             .map(|(edits, ref_len)| {
-                PyList::new(py, [edits.into_bound_py_any(py)?, ref_len.into_bound_py_any(py)?])
+                PyList::new(
+                    py,
+                    [edits.into_bound_py_any(py)?, ref_len.into_bound_py_any(py)?],
+                )
             })
             .collect()
     }
@@ -202,10 +233,18 @@ impl References {
             .segments
             .iter()
             .map(|refs| {
-                refs.iter().map(|r| r.iter().map(|(w, _)| PyBytes::new(py, w)).collect()).collect()
+                refs.iter()
+                    .map(|r| r.iter().map(|(w, _)| PyBytes::new(py, w)).collect())
+                    .collect()
             })
             .collect();
-        let options = (t.normalized, t.no_punct, t.asian_support, t.case_sensitive);
+        let options = (
+            t.normalized,
+            t.no_punct,
+            t.asian_support,
+            t.case_sensitive,
+            t.fixed,
+        );
         let args = (segments, options, this.bytes).into_bound_py_any(py)?;
         Ok((slf.get_type().getattr(intern!(py, "_restore"))?, args))
     }
@@ -213,16 +252,30 @@ impl References {
     #[staticmethod]
     fn _restore(
         segments: Vec<Vec<Vec<Bound<'_, PyBytes>>>>,
-        options: (bool, bool, bool, bool),
+        options: (bool, bool, bool, bool, bool),
         bytes: usize,
     ) -> Self {
-        let (normalized, no_punct, asian_support, case_sensitive) = options;
+        let (normalized, no_punct, asian_support, case_sensitive, fixed) = options;
         let segments = segments
             .iter()
-            .map(|refs| refs.iter().map(|words| collect_tokens(words.iter().map(|w| w.as_bytes()))).collect())
+            .map(|refs| {
+                refs.iter()
+                    .map(|words| collect_tokens(words.iter().map(|w| w.as_bytes())))
+                    .collect()
+            })
             .collect();
-        let tokenizer = Tokenizer { normalized, no_punct, asian_support, case_sensitive };
-        Self { segments, tokenizer, bytes }
+        let tokenizer = Tokenizer {
+            normalized,
+            no_punct,
+            asian_support,
+            case_sensitive,
+            fixed,
+        };
+        Self {
+            segments,
+            tokenizer,
+            bytes,
+        }
     }
 }
 
@@ -239,7 +292,10 @@ fn translation_edit_rate(
     words_ref: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<(usize, usize)> {
     let load = |words: &[Bound<'_, PyAny>]| -> PyResult<Tokens> {
-        let words = words.iter().map(|w| Text::new(w, false)).collect::<PyResult<Vec<_>>>()?;
+        let words = words
+            .iter()
+            .map(|w| Text::new(w, false))
+            .collect::<PyResult<Vec<_>>>()?;
         Ok(collect_tokens(words.iter().map(|w| &**w)))
     };
     Ok(Workspace::default().translation_edit_rate(&load(&words_hyp)?, &load(&words_ref)?))

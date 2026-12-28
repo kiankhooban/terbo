@@ -12,6 +12,10 @@ __all__ = ["TER", "translation_edit_rate"]
 class TER(_SacrebleuTER):
     """Drop-in replacement for `sacrebleu.metrics.TER`.
 
+    :param fix_tokenizer: Follow the original Tercom where the sacreBLEU normalization differs:
+        references are normalized once, words hyphenated across lines are joined, runs of kana are
+        split off and `<skipped>` tags are dropped. Only affects `normalized=True`. Scores can
+        differ from sacreBLEU, so the signature then says `tok:tercom-fixed`.
     :param threads: Number of threads. By default chosen from the input size and the CPU count.
     """
 
@@ -20,18 +24,22 @@ class TER(_SacrebleuTER):
                  asian_support: bool = False,
                  case_sensitive: bool = False,
                  references: Optional[Sequence[Sequence[str]]] = None,
-                 threads: Optional[int] = None):
+                 threads: Optional[int] = None,
+                 fix_tokenizer: bool = False):
         if threads is not None and threads < 1:
             raise ValueError("threads must be at least 1")
         self.threads = threads
+        self.fix_tokenizer = fix_tokenizer
         super().__init__(normalized, no_punct, asian_support, case_sensitive, references)
+        if fix_tokenizer:
+            self.tokenizer_signature = "tercom-fixed"
 
     def _cache_references(self, references: Sequence[Sequence[str]]) -> References:
         segments = [[ref for ref in refs if ref is not None] for refs in zip(*references)]
         counts = {len(refs) for refs in segments}
         self.num_refs = counts.pop() if len(counts) == 1 else -1
         return References(segments, self.normalized, self.no_punct, self.asian_support,
-                          self.case_sensitive, self.threads)
+                          self.case_sensitive, self.fix_tokenizer, self.threads)
 
     def _extract_corpus_statistics(self, hypotheses: Sequence[str],
                                    references: Optional[Sequence[Sequence[str]]]):

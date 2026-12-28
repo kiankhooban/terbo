@@ -3,17 +3,17 @@ requires = ["maturin>=1.9.4,<2"]
 build-backend = "maturin"
 
 [project]
-name = "fastter"
+name = "terbo"
 version = "0.1.0"
 description = "Rust implementation of sacreBLEU TER"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
-dependencies = ["sacrebleu>=2.6,<3"]
+dependencies = ["sacrebleu==2.6.*"]
 
 [project.optional-dependencies]
 test = ["pytest", "hypothesis"]
 
 [tool.maturin]
 python-source = "python"
-module-name = "fastter._core"
+module-name = "terbo._core"

@@ -6,7 +6,7 @@ import time
 from sacrebleu.metrics import TER
 from sacrebleu.metrics.lib_ter import translation_edit_rate as expected_rate
 
-import fastter
+import terbo
 
 ALPHABETS = [
     "aB1.,-'s \n&;",
@@ -59,7 +59,7 @@ def random_text(rng):
 
 def check_pair(rng):
     hyp, ref = random_pair(rng)
-    expected, actual = expected_rate(hyp, ref), fastter.translation_edit_rate(hyp, ref)
+    expected, actual = expected_rate(hyp, ref), terbo.translation_edit_rate(hyp, ref)
     assert actual == expected, (hyp, ref, expected, actual)
 
 
@@ -75,7 +75,7 @@ def check_texts(rng):
     hyps = [hyp for hyp, _ in segments]
     streams = list(zip(*(refs for _, refs in segments)))
     expected = TER(**options)._extract_corpus_statistics(hyps, streams)
-    actual = fastter.TER(**options, threads=rng.randint(1, 3))._extract_corpus_statistics(hyps, streams)
+    actual = terbo.TER(**options, threads=rng.randint(1, 3))._extract_corpus_statistics(hyps, streams)
     for segment, want, got in zip(segments, expected, actual, strict=True):
         assert got == want, (options, segment, want, got)
 

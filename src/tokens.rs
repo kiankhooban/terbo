@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 /// Hash of a token. All tokens share one seed so stored hashes stay comparable.
 pub fn hash_token(word: &[u8]) -> u64 {
     static STATE: OnceLock<DefaultHashBuilder> = OnceLock::new();
-    STATE.get_or_init(DefaultHashBuilder::default).hash_one(word)
+    STATE
+        .get_or_init(DefaultHashBuilder::default)
+        .hash_one(word)
 }
 
 struct Word {
@@ -37,13 +39,19 @@ impl Tokens {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], u64)> {
-        self.words.iter().map(|w| (&self.text[w.start..w.end], w.hash))
+        self.words
+            .iter()
+            .map(|w| (&self.text[w.start..w.end], w.hash))
     }
 
     pub fn push(&mut self, word: &[u8]) {
         let start = self.text.len();
         self.text.extend_from_slice(word);
-        self.words.push(Word { start, end: self.text.len(), hash: hash_token(word) });
+        self.words.push(Word {
+            start,
+            end: self.text.len(),
+            hash: hash_token(word),
+        });
     }
 
     fn clear(&mut self) {
@@ -53,7 +61,11 @@ impl Tokens {
 
     fn add_word(&mut self, start: usize, end: usize) {
         if end > start {
-            self.words.push(Word { start, end, hash: hash_token(&self.text[start..end]) });
+            self.words.push(Word {
+                start,
+                end,
+                hash: hash_token(&self.text[start..end]),
+            });
         }
     }
 }
@@ -64,6 +76,8 @@ pub struct Tokenizer {
     pub no_punct: bool,
     pub asian_support: bool,
     pub case_sensitive: bool,
+    /// Follow Tercom where sacreBLEU normalizes differently.
+    pub fixed: bool,
 }
 
 /// Buffers for the normalization passes.
@@ -80,13 +94,13 @@ impl Tokenizer {
     pub fn tokenize(&self, text: &[u8], scratch: &mut Scratch, out: &mut Tokens) {
         out.clear();
         if self.normalized {
-            let mut text = trim_end(text);
+            let mut text = if self.fixed { text } else { trim_end(text) };
             let mut lowered = std::mem::take(&mut scratch.lowered);
             if !self.case_sensitive {
                 lowercase(text, &mut lowered);
                 text = &lowered;
             }
-            normalize(text, self.asian_support, scratch);
+            normalize(text, self.asian_support, self.fixed, scratch);
             scratch.lowered = lowered;
             self.split(&scratch.current, false, out);
         } else {
@@ -95,10 +109,11 @@ impl Tokenizer {
     }
 
     /// sacreBLEU tokenizes references twice, and normalizing already normalized text can split it
-    /// further. Scores only match if that is repeated here.
+    /// further. Unless `fixed` is set, that is repeated here so that scores match.
     pub fn tokenize_reference(&self, text: &[u8], scratch: &mut Scratch, out: &mut Tokens) {
         self.tokenize(text, scratch, out);
-        if self.normalized {
+        if self.normalized && !self.fixed && out.iter().any(|(word, _)| normalization_splits(word))
+        {
             let words: Vec<&[u8]> = out.iter().map(|(word, _)| word).collect();
             let joined = words.join(&b' ');
             self.tokenize(&joined, scratch, out);
@@ -174,7 +189,9 @@ pub fn can_lowercase(text: &str) -> bool {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         let covered = match c {
-            'Σ' => chars.peek().is_some_and(|n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ω' | 'ά'..='ώ')),
+            'Σ' => chars
+                .peek()
+                .is_some_and(|n| matches!(n, 'a'..='z' | 'A'..='Z' | 'Α'..='Ω' | 'ά'..='ώ')),
             '\0'..='\u{12F}' | '\u{131}'..='\u{24F}' | '\u{370}'..='\u{52F}' => true,
             '\u{590}'..='\u{109F}' | '\u{2000}'..='\u{20FF}' | '\u{2E80}'..='\u{A3FF}' => true,
             '\u{AC00}'..='\u{D7A3}' | '\u{FF00}'..='\u{FF20}' | '\u{FF3B}'..='\u{FFEF}' => true,
@@ -217,29 +234,49 @@ fn lowercase(text: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Leaves the normalized text in `scratch.current`.
-fn normalize(text: &[u8], asian: bool, scratch: &mut Scratch) {
-    let Scratch { current: a, other: b, .. } = scratch;
+/// Whether normalizing a token again can split it. Separators, entities and split characters are
+/// tokens of their own after the first time.
+fn normalization_splits(word: &[u8]) -> bool {
+    let digit = |i: usize| word.get(i).is_some_and(u8::is_ascii_digit);
+    word.len() > 1
+        && (word.ends_with(b"'s")
+            || word.iter().enumerate().any(|(i, &b)| match b {
+                b'.' | b',' => i == 0 || !digit(i - 1) || !digit(i + 1),
+                b'-' => i > 0 && digit(i - 1),
+                _ => false,
+            }))
+}
 
-    // Join lines and decode the XML entities, `&amp;` before `&lt;` and `&gt;`.
+/// Leaves the normalized text in `scratch.current`.
+fn normalize(text: &[u8], asian: bool, fixed: bool, scratch: &mut Scratch) {
+    let Scratch {
+        current: a,
+        other: b,
+        ..
+    } = scratch;
+
+    // Join lines. Tercom drops a hyphen that ends a line, sacreBLEU one that starts a line.
     a.clear();
     a.push(b' ');
-    let mut rest = text;
-    while let [first, tail @ ..] = rest {
-        rest = tail;
-        match *first {
-            b'\n' => match tail {
-                [b'-', after @ ..] => rest = after,
-                _ => a.push(b' '),
-            },
-            c => a.push(c),
-        }
-    }
+    a.extend_from_slice(text);
     a.push(b' ');
+    if fixed {
+        remove(a, b, b"<skipped>");
+        remove(a, b, b"-\n");
+    } else {
+        remove(a, b, b"\n-");
+    }
+    replace(a, b, |s, i| (s[i] == b'\n').then_some((" ", 1)));
 
+    // Decode the XML entities, `&amp;` before `&lt;` and `&gt;`, and pad separators.
     b.clear();
+    let mut copied = 0;
     let mut i = 0;
     while i < a.len() {
+        if !is_separator(a[i]) {
+            i += 1;
+            continue;
+        }
         let tail = &a[i..];
         let (c, len) = if tail[0] != b'&' {
             (tail[0], 1)
@@ -258,71 +295,98 @@ fn normalize(text: &[u8], asian: bool, scratch: &mut Scratch) {
         } else {
             (b'&', 1)
         };
-        if is_separator(c) {
-            b.extend_from_slice(&[b' ', c, b' ']);
-        } else {
-            b.push(c);
-        }
+        b.extend_from_slice(&a[copied..i]);
+        b.extend_from_slice(&[b' ', c, b' ']);
         i += len;
+        copied = i;
     }
+    b.extend_from_slice(&a[copied..]);
+    std::mem::swap(a, b);
 
     // "'s " -> " 's "
-    a.clear();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'\'' && b[i + 1..].starts_with(b"s ") {
-            a.push(b' ');
-        }
-        a.push(c);
-    }
+    replace(a, b, |s, i| {
+        (s[i] == b'\'' && s[i + 1..].starts_with(b"s ")).then_some((" '", 1))
+    });
 
-    // The three passes below mirror `re.sub`: matches do not overlap, hence `free`, the end of
-    // the previous match.
-    b.clear();
+    // The passes below mirror `re.sub`: matches do not overlap, hence `free`, the end of the
+    // previous match.
     let mut free = 0;
-    for (i, &c) in a.iter().enumerate() {
-        if is_stop(c) && i > free && !a[i - 1].is_ascii_digit() {
-            b.extend_from_slice(&[b' ', c, b' ']);
+    replace(a, b, |s, i| {
+        let split = is_stop(s[i]) && i > free && !s[i - 1].is_ascii_digit();
+        split.then(|| {
             free = i + 1;
-        } else {
-            b.push(c);
-        }
-    }
-
-    a.clear();
+            (pad_stop(s[i]), 1)
+        })
+    });
     free = 0;
-    for (i, &c) in b.iter().enumerate() {
-        if is_stop(c) && i >= free && b.get(i + 1).is_some_and(|n| !n.is_ascii_digit()) {
-            a.extend_from_slice(&[b' ', c, b' ']);
+    replace(a, b, |s, i| {
+        let split = is_stop(s[i]) && i >= free && s.get(i + 1).is_some_and(|n| !n.is_ascii_digit());
+        split.then(|| {
             free = i + 2;
-        } else {
-            a.push(c);
-        }
-    }
+            (pad_stop(s[i]), 1)
+        })
+    });
+    replace(a, b, |s, i| {
+        (s[i] == b'-' && s[i - 1].is_ascii_digit()).then_some((" - ", 1))
+    });
 
-    b.clear();
-    let mut i = 0;
-    while i < a.len() {
-        let c = a[i];
-        if c == b'-' && a[i - 1].is_ascii_digit() {
-            b.extend_from_slice(b" - ");
-            i += 1;
-        } else if asian && c >= 0x80 {
-            let (code, len) = decode(&a[i..]);
-            let split = is_split_asian(code) || is_asian_punct(code);
-            if split {
+    if asian {
+        b.clear();
+        let mut previous = None;
+        let mut i = 0;
+        while i < a.len() {
+            let (c, len) = decode(&a[i..]);
+            let split = is_split_asian(c) || is_asian_punct(c);
+            let script = if fixed { kana_script(c) } else { None };
+            if split || script != previous {
                 b.push(b' ');
             }
             b.extend_from_slice(&a[i..i + len]);
             if split {
                 b.push(b' ');
             }
+            previous = script;
             i += len;
-        } else {
-            b.push(c);
-            i += 1;
+        }
+        std::mem::swap(a, b);
+    }
+}
+
+fn remove(text: &mut Vec<u8>, other: &mut Vec<u8>, pattern: &[u8]) {
+    let mut free = 0;
+    replace(text, other, |s, i| {
+        let found = i >= free && s[i..].starts_with(pattern);
+        found.then(|| {
+            free = i + pattern.len();
+            ("", pattern.len())
+        })
+    });
+}
+
+/// Rewrites `text`. `edit` returns the replacement for the bytes at a position and their number.
+#[inline(always)]
+fn replace(
+    text: &mut Vec<u8>,
+    other: &mut Vec<u8>,
+    mut edit: impl FnMut(&[u8], usize) -> Option<(&'static str, usize)>,
+) {
+    other.clear();
+    let mut copied = 0;
+    for i in 0..text.len() {
+        if let Some((new, len)) = edit(text, i) {
+            other.extend_from_slice(&text[copied..i]);
+            other.extend_from_slice(new.as_bytes());
+            copied = i + len;
         }
     }
-    std::mem::swap(a, b);
+    if copied > 0 {
+        other.extend_from_slice(&text[copied..]);
+        std::mem::swap(text, other);
+    }
+}
+
+fn pad_stop(b: u8) -> &'static str {
+    if b == b'.' { " . " } else { " , " }
 }
 
 /// Strips what `str.rstrip` strips.
@@ -349,7 +413,10 @@ fn decode(s: &[u8]) -> (u32, usize) {
         ..0x80 => (u32::from(s[0]), 1),
         0x80..0xE0 => (u32::from(s[0] & 0x1F) << 6 | low(1), 2),
         0xE0..0xF0 => (u32::from(s[0] & 0x0F) << 12 | low(1) << 6 | low(2), 3),
-        _ => (u32::from(s[0] & 0x07) << 18 | low(1) << 12 | low(2) << 6 | low(3), 4),
+        _ => (
+            u32::from(s[0] & 0x07) << 18 | low(1) << 12 | low(2) << 6 | low(3),
+            4,
+        ),
     }
 }
 
@@ -371,6 +438,17 @@ fn is_punct(c: u32) -> bool {
 /// `[{-~[-` -&(-+:-@/]`
 fn is_separator(b: u8) -> bool {
     matches!(b, b'{'..=b'~' | b'['..=b'`' | b' '..=b'&' | b'('..=b'+' | b':'..=b'@' | b'/')
+}
+
+/// Tercom separates runs of these scripts from their surroundings. The patterns for this in
+/// sacreBLEU never match, so only `fixed` tokenizers use it.
+fn kana_script(c: u32) -> Option<u8> {
+    match c {
+        0x3040..=0x309F => Some(0),
+        0x30A0..=0x30FF => Some(1),
+        0x31F0..=0x31FF => Some(2),
+        _ => None,
+    }
 }
 
 /// Upper limit 0x3F22 as in sacreBLEU, although the block it names ends at 0x32FF.
